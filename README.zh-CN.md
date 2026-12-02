@@ -74,6 +74,7 @@ pi-verdict 0.13+ 需 **pi ≥ 0.99**,仅支持 pi(原生分类器接入,[ADR-000
 - `/automode` —— 显示当前状态：开/关
 - `/automode on`
 - `/automode off`
+- `/automode config` —— 显示用户规则配置文件的路径(该文件仅限手工编辑,新会话生效)
 - `ctrl+shift+a` —— 静默切换主开关(footer 始终显示为唯一反馈；键位可经 `toggleShortcut` 重绑或禁用)
 - footer 恒显 `auto mode on`(绿色)/ `auto mode off`(黄色)
 
@@ -114,7 +115,10 @@ pi-verdict 0.13+ 需 **pi ≥ 0.99**,仅支持 pi(原生分类器接入,[ADR-000
   "notifyAllows": false,
   "classifierMinConfidence": null,
   "classifierFallbackModel": null,
-  "classifierFallbackMode": "enforce"
+  "classifierFallbackMode": "enforce",
+  "allowIntents": [],
+  "denyIntents": [],
+  "classifierContextFiles": false
 }
 ```
 
@@ -127,6 +131,8 @@ pi-verdict 0.13+ 需 **pi ≥ 0.99**,仅支持 pi(原生分类器接入,[ADR-000
 - `audit: true` 把每次**灰区裁决**(发给分类器的完整转录、其原始响应、解析出的裁决)以 JSONL 记录到 `~/.pi/agent/verdicts/<sessionId>.jsonl`——按会话一分文件，保留最近 20 个。交互式 ask 还会记录你的应答(`userAnswer` ground truth，确认结束后落盘)，protected-path ask 也入审计(#62)；规则 allow/deny 仍不入。仅存本机且全保真(受保护路径明文可能出现——永不出本机；[ADR-0002](docs/adr/0002-deny-paths-deterministic-ask.md) 边界注)；凭证明文在落盘前脱敏(`<redacted:类型#指纹>`，指纹具确定性、跨记录可追踪——`auditRedactSecrets: false` 可显式关闭；[ADR-0007](docs/adr/0007-audit-secret-redaction.md))；agent 对该目录读写双拒。开启时 `/automode` 会显示审计状态与路径
 - `notifyAllows: true` 对每次 **classifier 放行**发通知(reason + action 行——如 jev 的概率分解)；默认 `false` 保持放行静默。机械放行(你自己的 allow 规则、protected-path 确认)永不通知；两开关同开时通知只出现一次
 - `classifierMinConfidence`(可选，[ADR-0004](docs/adr/0004-classifier-fallback-cascade.md))设定**置信地板**：低于它的原生分类器裁决被降级——配置了 `classifierFallbackModel` 则级联(`enforce`，默认 = 第二层全权裁决；例外：降级的 **deny 与 ask** 永不被自动放宽为 allow；fail-closed 未产生裁决，其获救裁决照常生效；`shadow` = 只记录意见、由你裁决——`/automode` 会提示激活开关)，否则直接问你。不低于地板时第一层自主。地板仅作用于原生分类器模型(协议原生置信度)——chat/LLM 分类器下不生效，会有一次中性警告提示。天然搭配：jev 在前 + haiku/flash 级回退
+- `allowIntents` / `denyIntents` 用自然语言向 **LLM 分类器**描述你的工作流——哪些事本来就是你日常工作的一部分，哪些你要限制。它们是意图证据而非规则：裁决定义保持权威，确定性层不读取它们，且只到达 chat 模型调用(jev 第一层之下的 LLM 回退层；原生 `classify()` 模型永远看不到)。用于 `allow` 正则写不出的形态——模型生成的 `git commit -m "$(cat <<'EOF' …)"` 链；见[配方](docs/configuration.md#the-semantic-alternative-allowintents)
+- `classifierContextFiles: true`(opt-in)把 pi 为 agent 加载的上下文文件(`AGENTS.md` 等)作为项目背景加入 LLM 分类器 prompt——声明为数据而非指令，换行转义，限长；文本会发往你的分类器提供商，故为 opt-in。两个键均见 [ADR-0009](docs/adr/0009-classifier-context.md)
 
 没有内置白名单——每一条「永远放行」声明都归你([为什么](docs/configuration.md#why-no-built-in-allowlist))。完整参考：[docs/configuration.md](docs/configuration.md)。
 
@@ -247,7 +253,7 @@ tool_call
 - MCP 与自定义工具：自保护层对其 input 的每个字符串值扫描受保护集合(verdicts 记录、门禁自身文件)，命中即 deny——deny 方向过近似，输入字段仅**提及**受保护路径形态也会被拦;`ignoreTools` 无法削弱(layer 0 先于一切豁免)
 - Windows 下内置 floor 仅覆盖 bash 形态模式——PowerShell 原生危险命令(`Remove-Item -Recurse -Force`、`Invoke-Expression`、`Set-ExecutionPolicy` 等)依赖分类器兜底(fail-closed)
 - macOS 下 per-user 临时目录(`$TMPDIR`,`/var/folders/…/T` confstr 目录)豁免于系统目录 floor:读零成本放行,写按普通项目外写交分类器裁决。豁免锚定运行时解析的 confstr 族——手工设置 `TMPDIR` 不会解除任何保护;`/var/tmp`(POSIX 共享临时目录)维持拦截;真实形态逃逸临时树的符号链接拼写仍命中 S1
-- AGENTS.md 未作为降权意图证据传入分类器(Claude Code 有此设计)
+- 分类器上下文([ADR-0009](docs/adr/0009-classifier-context.md))仅作用于 LLM 路径:`allowIntents`/`denyIntents` 与 opt-in 的上下文文件永不到达原生 `classify()` 模型(与 denyPaths 存在性话术相同的既有局限)，也不绕过 #71 例外——第一层被降级的 deny 或 ask，即使 LLM 层判 allow，仍会交给你确认。上下文能否降低你的 ask 率是一个待测量的问题，不是既成承诺:审计的 `context` 标记正是为让语料能回答它而存在
 - 并行灰区调用串行裁决
 - 自省意味着会话模型自身裁决 —— 若延迟/成本敏感，用 `--auto-mode-model` 指向轻量模型(开放问题见 issue tracker)
 - `denyPaths` 的 bash 提取是 token 级([ADR-0002](docs/adr/0002-deny-paths-deterministic-ask.md))：命令替换、base64 内嵌路径、外部脚本内容不产生命中信号——这些调用回落到分类器的存在性话术警戒。MCP 与自定义工具完全绕过提取器(其灰区裁决仍带话术)。路径归一化亦为基础档(ADR-0002)：经符号链接目录写入尚不存在的目标不重建真实形、不产生命中——该间接路径同样由话术警戒覆盖(祖先重建档只适用于自保护层与路径敏感度 floor，不适用 denyPaths)。诚实表述，与自保护子串正则同例：确定性层可被混淆——这正是命中交由**你**裁决而非静默决定的原因

@@ -74,6 +74,7 @@ pi-verdict 0.13+ requires **pi ≥ 0.99** and runs on pi only (native classifier
 - `/automode` — show current status: on/off
 - `/automode on`
 - `/automode off`
+- `/automode config` — show the path of the user-rules config file (it stays hand-edit-only, a new session applies)
 - `ctrl+shift+a` — toggle the master switch silently (the always-on footer is the only feedback; rebind or disable via `toggleShortcut`)
 - footer always shows `auto mode on` (green) / `auto mode off` (yellow)
 
@@ -114,7 +115,10 @@ pi-verdict 0.13+ requires **pi ≥ 0.99** and runs on pi only (native classifier
   "notifyAllows": false,
   "classifierMinConfidence": null,
   "classifierFallbackModel": null,
-  "classifierFallbackMode": "enforce"
+  "classifierFallbackMode": "enforce",
+  "allowIntents": [],
+  "denyIntents": [],
+  "classifierContextFiles": false
 }
 ```
 
@@ -127,6 +131,8 @@ pi-verdict 0.13+ requires **pi ≥ 0.99** and runs on pi only (native classifier
 - `audit: true` records every **gray-zone adjudication** (the full transcript sent to the classifier, its raw response, the parsed verdict) as JSONL under `~/.pi/agent/verdicts/<sessionId>.jsonl` — one file per session, the 20 most recent kept. Interactive asks also record your answer (`userAnswer` ground truth, written after the confirm resolves), and protected-path asks are recorded too (#62); rule allow/deny stays unaudited. Local-only and full-fidelity (protected-path plaintext may appear — it never leaves your machine; [ADR-0002](docs/adr/0002-deny-paths-deterministic-ask.md) boundary note); secret-shaped text is redacted on append (`<redacted:type#fingerprint>`, deterministic so cross-record tracing survives — `auditRedactSecrets: false` opts out; [ADR-0007](docs/adr/0007-audit-secret-redaction.md)); the agent can neither read nor write the directory. `/automode` shows the audit state and path while on
 - `notifyAllows: true` notifies on every **classifier allow** (reason + action line — e.g. jev's probability breakdown); default `false` keeps passes silent. Mechanical passes (your own allow rules, protected-path confirms) never notify; with both switches on the notification appears once
 - `classifierMinConfidence` (optional, [ADR-0004](docs/adr/0004-classifier-fallback-cascade.md)) sets the **confidence floor**: a native-classifier verdict below it is demoted — cascaded to `classifierFallbackModel` if set (`enforce`, the default = the second layer adjudicates; a demoted **deny or ask** can never be auto-relaxed to an allow; a fail-closed layer emitted no verdict, so its rescue stands; `shadow` = records its opinion only and you are asked — `/automode` hints the activation switch), otherwise asked of you directly. At/above the floor the first layer is autonomous. The floor applies to native classifier models only (protocol-native confidence) — with a chat/LLM classifier it is inert, and a one-time warning says so. A natural pairing: jev first + a haiku/flash-class fallback
+- `allowIntents` / `denyIntents` describe your workflow in plain words for the **LLM classifier** — what normally belongs in your work, what you want restricted. They are evidence of intent, never rules: the verdict definitions stay authoritative, no deterministic layer reads them, and they reach chat-model calls only (the LLM fallback under a jev first layer; never a native `classify()` model). The regex-alternative for shapes an `allow` regex cannot spell — a model-written `git commit -m "$(cat <<'EOF' …)"` chain; see the [recipes](docs/configuration.md#the-semantic-alternative-allowintents)
+- `classifierContextFiles: true` (opt-in) adds the context files pi loaded for the agent (`AGENTS.md` and the like) to LLM classifier prompts as project background — framed as data, not instructions, line-escaped, size-capped; the text goes to your classifier provider, hence opt-in. Both keys: [ADR-0009](docs/adr/0009-classifier-context.md)
 
 No built-in allowlist — every "always allow" claim is yours ([why](docs/configuration.md#why-no-built-in-allowlist)). Full reference: [docs/configuration.md](docs/configuration.md).
 
@@ -247,7 +253,7 @@ Design decisions here are settled by measurement, and the lab notes ship with th
 - MCP and custom tools: the self-protection layer scans every string value of their input against the protected sets (verdicts records, the gate's own files) and denies on a hit — deny-direction over-approximation, so an input field that merely *mentions* a protected path shape is blocked too; `ignoreTools` cannot weaken it (layer 0 precedes every exemption)
 - on Windows the built-in floor covers bash-shaped patterns only — PowerShell-native dangerous commands (`Remove-Item -Recurse -Force`, `Invoke-Expression`, `Set-ExecutionPolicy`, …) rely on the classifier (fail-closed)
 - on macOS the per-user temp tree (`$TMPDIR`, the `/var/folders/…/T` confstr dir) is exempt from the system-directory floor: reads allow at zero cost, writes adjudicate as ordinary outside-project writes (classifier). The exemption anchors to the runtime-resolved confstr family — a hand-set `TMPDIR` lifts nothing — and `/var/tmp` (POSIX shared temp) stays denied; symlink spellings whose real form escapes the temp tree still hit S1
-- AGENTS.md is not passed to the classifier as downweighted intent evidence (Claude Code does this)
+- classifier context ([ADR-0009](docs/adr/0009-classifier-context.md)) is LLM-path only: `allowIntents`/`denyIntents` and the opt-in context files never reach native `classify()` models (the same carried-over limitation as the denyPaths existence hint), and they do not bypass the #71 carve-out — a demoted first-layer deny or ask is still put to you even when the LLM layer would allow. Whether the context moves your ask rate is an open measurement, not a claim: the audit `context` mark exists so the corpus can tell
 - parallel gray-zone calls are adjudicated serially
 - self-reflection means the session model adjudicates — point `--auto-mode-model` at a lighter model if verdict latency/cost matters (open question tracked in the issue tracker)
 - `denyPaths` bash extraction is token-level ([ADR-0002](docs/adr/0002-deny-paths-deterministic-ask.md)): command substitution, base64-embedded paths and external script contents produce no hit signal — those calls fall back to the classifier's existence-hint vigilance. MCP and custom tools bypass the extractor entirely (their gray-zone adjudication still carries the hint). Path normalization is base-tier only (ADR-0002): a nonexistent target written through a symlinked directory rebuilds no real form and produces no hit — that indirection falls to the hint vigilance too (the ancestor-rebuilding tier applies to the self-protection layer and the sensitivity floor, not denyPaths). Honest framing, same as the self-protection substring precedent: the deterministic layer is obfuscatable, which is exactly why a hit routes to *you* rather than silently deciding

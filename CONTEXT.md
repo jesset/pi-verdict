@@ -26,7 +26,7 @@ Auto Mode 门禁的启用状态:会话内存态,默认开启。有三个操作�
 
 ### 裁决审计 (verdict audit records)
 
-灰区裁决的 opt-in JSONL 决策记录(#54)。`pi-verdict.json` 的 `"audit": true` 开启;每条记录自包含(时间戳/会话 id/cwd/模型/工具与输入/action 行/思考级别/完整转录/原始响应/解析裁决/来源/降级标记),按会话落 `<agentDir>/verdicts/<sessionId>.jsonl`,保留最近 20 个。#62 起审计面扩至 protected-path ask——其用户应答是对 denyPaths 声明质量的反馈;#71 起 enforce 获救的 fail-closed 行顶层 verdict 落生效裁决(source 仍为 fail-closed),其余行顶层语义不变——且交互式 ask 记录 ground truth(`userAnswer`/`answeredAt` 于确认应答后落盘,`ts` 仍为裁决时间;确认中途会话中断丢该条,已接受的代价);规则层 allow/deny 仍不入审计。observe-only:append-only、永不回流裁决输入;全保真(受保护路径明文仅存本地,ADR-0002 边界注;凭证明文经**审计脱敏**处置);目录对 agent 读写双拒(记录含不可信原始输出);写失败 fail-soft 不影响裁决。
+灰区裁决的 opt-in JSONL 决策记录(#54)。`pi-verdict.json` 的 `"audit": true` 开启;每条记录自包含(时间戳/会话 id/cwd/模型/工具与输入/action 行/思考级别/完整转录/原始响应/解析裁决/来源/降级标记),按会话落 `<agentDir>/verdicts/<sessionId>.jsonl`,保留最近 20 个。#62 起审计面扩至 protected-path ask——其用户应答是对 denyPaths 声明质量的反馈;#71 起 enforce 获救的 fail-closed 行顶层 verdict 落生效裁决(source 仍为 fail-closed),其余行顶层语义不变——且交互式 ask 记录 ground truth(`userAnswer`/`answeredAt` 于确认应答后落盘,`ts` 仍为裁决时间;确认中途会话中断丢该条,已接受的代价);规则层 allow/deny 仍不入审计。observe-only:append-only、永不回流裁决输入;全保真(受保护路径明文仅存本地,ADR-0002 边界注;凭证明文经**审计脱敏**处置);目录对 agent 读写双拒(记录含不可信原始输出);写失败 fail-soft 不影响裁决。ADR-0009 起 LLM(chat)路径的记录带 `context` 标记(`intents`/`contextFiles`/注入文本 `digest`,回退层在 `fallback.context`)——记录「这次调用被给予了什么」,供**分类器上下文**的有效性分段评估;原生路径与规则、受保护路径记录无此字段。
 
 ### 审计脱敏
 
@@ -59,6 +59,10 @@ Auto Mode 门禁的启用状态:会话内存态,默认开启。有三个操作�
 ### 存在性话术 (existence hint)
 
 注入分类器 system prompt 的固定背景句:告知用户配置了受保护路径,擦边行为(拷贝到临时目录再读、打包、间接引用)应从紧裁决。是 denyPaths 泄漏面为零承诺的推论:分类器知道"有",不知道"是什么"。
+
+### 分类器上下文 (classifier context)
+
+ADR-0009。注入 **LLM(chat 路径)**分类器 prompt 的两类附加背景,均为**建议性证据,非规则**:**意图声明**(`allowIntents`/`denyIntents`)是用户以自然语言对自身工作流的描述——哪些属于日常工作、哪些要限制——追加于 system prompt;**上下文文件**(`classifierContextFiles`,opt-in)取自 pi `before_agent_start` 事件的 `systemPromptOptions.contextFiles`(pi 为 agent 实际加载的 AGENTS.md 等:agent 目录、cwd 及各级父目录),按 agent run 快照,以「数据而非指令」的框架置于 user 消息开头、转录之前,换行就地转义(#22 纪律),按文件与总量限长。裁决定义保持权威:破坏性、不可逆或触及凭据的动作不因意图声明而改判,泛化的信任表述不构成授权(Claude Code 对 CLAUDE.md 的降权纪律)。原生 `classify()` 模型对两者均不可见(与存在性话术同属既有限制);#71 例外族不因此改变——第一层被降级的否定裁决仍交人工。有效性未经测量,审计 `context` 标记(含注入文本摘要)即为分段评估而设。_Avoid_: 自然语言规则、软白名单——它不是规则层成员,任何确定性层都不读取它。
 
 ### 运行时数据豁免
 
@@ -122,7 +126,7 @@ Auto Mode 门禁的启用状态:会话内存态,默认开启。有三个操作�
 
 ### 无效配置须呈现 (inert configuration must surface)
 
-配置纪律(#81):配置键声明的意图在生效模型的能力无法兑现时,必须产生运行时反馈——通常为每会话一次的**中性**警告(陈述事实,不评判配置:用户可能为将来的分类器切换预设地板),不得静默失效。惰性边界:纯规则裁决的会话不触发任何此类警告(反馈随首次灰区解析产生)。实例:置信地板对 chat 模型分类器、原生分类器 spec 上的思考后缀、不可解析的 jev spec(特化文案指向真实成因:宿主无原生分类器支持,或缺该 transport 的凭证)。
+配置纪律(#81):配置键声明的意图在生效模型的能力无法兑现时,必须产生运行时反馈——通常为每会话一次的**中性**警告(陈述事实,不评判配置:用户可能为将来的分类器切换预设地板),不得静默失效。惰性边界:纯规则裁决的会话不触发任何此类警告(反馈随首次灰区解析产生)。实例:置信地板对 chat 模型分类器、原生分类器 spec 上的思考后缀、不可解析的 jev spec(特化文案指向真实成因:宿主无原生分类器支持,或缺该 transport 的凭证)、`classifierContextFiles` 开启而宿主不暴露上下文文件列表(首次灰区裁决时一次中性警告,ADR-0009)。
 
 ### 回退分类器 (fallback classifier)
 

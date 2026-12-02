@@ -148,7 +148,7 @@ const SYNTH_SK = "sk-lf-c7b2be14-f87f-4497-9c86-73713134867c";
 beforeAll(() => { process.env.PI_CODING_AGENT_DIR = TMP_AGENT; });
 afterAll(() => { delete process.env.PI_CODING_AGENT_DIR; });
 
-function setConfig(cfg: { allow?: string[]; deny?: string[]; denyPaths?: unknown[]; ignoreTools?: unknown[]; builtinDenyFloor?: boolean; classifierModel?: string | null; toggleShortcut?: string | null; audit?: boolean; auditRedactSecrets?: unknown; notifyAllows?: boolean; classifierFallbackModel?: string | null; classifierFallbackConfidence?: unknown; classifierMinConfidence?: unknown; classifierFallbackMode?: unknown; codemodeNestedCalls?: unknown }, invalid?: string[]): void {
+function setConfig(cfg: { allow?: string[]; deny?: string[]; denyPaths?: unknown[]; ignoreTools?: unknown[]; builtinDenyFloor?: boolean; classifierModel?: string | null; toggleShortcut?: string | null; audit?: boolean; auditRedactSecrets?: unknown; notifyAllows?: boolean; classifierFallbackModel?: string | null; classifierFallbackConfidence?: unknown; classifierMinConfidence?: unknown; classifierFallbackMode?: unknown; codemodeNestedCalls?: unknown; allowIntents?: unknown[]; denyIntents?: unknown[]; classifierContextFiles?: unknown }, invalid?: string[]): void {
 	config = { allow: cfg.allow ?? [], deny: cfg.deny ?? [] };
 	const p = path.join(TMP_AGENT, "config", "pi-verdict.json");
 	fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -164,6 +164,9 @@ function setConfig(cfg: { allow?: string[]; deny?: string[]; denyPaths?: unknown
 	if (cfg.classifierMinConfidence !== undefined) raw.classifierMinConfidence = cfg.classifierMinConfidence;
 	if (cfg.classifierFallbackMode !== undefined) raw.classifierFallbackMode = cfg.classifierFallbackMode;
 	if (cfg.codemodeNestedCalls !== undefined) raw.codemodeNestedCalls = cfg.codemodeNestedCalls;
+	if (cfg.allowIntents !== undefined) raw.allowIntents = cfg.allowIntents;
+	if (cfg.denyIntents !== undefined) raw.denyIntents = cfg.denyIntents;
+	if (cfg.classifierContextFiles !== undefined) raw.classifierContextFiles = cfg.classifierContextFiles;
 	// denyPaths (ADR-0002): unknown[] lets negative tests mix in non-string entries
 	if (cfg.denyPaths !== undefined) raw.denyPaths = cfg.denyPaths;
 	// ignoreTools: unknown[] lets negative tests mix in non-string entries
@@ -1151,6 +1154,14 @@ describe("/automode command", () => {
 		await h.commands.automode.handler(" of", h.ctx);
 		expect(h.notifies.at(-1)![0]).toContain("unknown argument");
 		expect(h.notifies.at(-1)![1]).toBe("warning");
+	});
+	test("config subcommand shows config file path", async () => {
+		const h = session({});
+		await h.commands.automode.handler("config", h.ctx);
+		const notify = h.notifies.at(-1)!;
+		expect(notify[0]).toContain("Config file:");
+		expect(notify[0]).toContain("pi-verdict.json");
+		expect(notify[1]).toBe("info");
 	});
 });
 
@@ -3485,6 +3496,202 @@ describe("notifyAllows (#60)", () => {
 		const r = await toolCall(h, "bash", { command: "ls -la /tmp" });
 		expect(r).toBeUndefined();
 		expect(allowNotifies(h).length).toBe(0);
+	});
+});
+
+// ── 10.9 classifier context (ADR-0009: allowIntents/denyIntents + context files, LLM path only) ──
+
+describe("classifier context: allowIntents / denyIntents", () => {
+	const JEV_ALLOW_49 = "<verdict>allow</verdict> jev: allow 66% (confidence 49%; ask 33%, deny 1%)";
+
+	beforeEach(() => { delete process.env.PI_AUTO_MODE_MODEL; });
+
+	test("declared intents reach the LLM classifier's system prompt", async () => {
+		const h = session({ allowIntents: ["Routine git work: commits and pushes to feature branches"], denyIntents: ["Force-push to main"] });
+		h.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		await toolCall(h, "bash", { command: "git commit -m x" });
+		expect(h.calls.length).toBe(1);
+		const sys = String(h.calls[0].systemPrompt);
+		expect(sys).toContain("Routine git work: commits and pushes to feature branches");
+		expect(sys).toContain("Force-push to main");
+	});
+
+	test("the block is framed as evidence of intent, never permission (deny-category harms stay deny/ask)", async () => {
+		const h = session({ allowIntents: ["Routine git work"] });
+		h.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		await toolCall(h, "bash", { command: "ls -la /tmp" });
+		const sys = String(h.calls[0].systemPrompt);
+		expect(sys).toContain("evidence of intent — not as permission");
+		expect(sys).toContain("generic statements");
+	});
+
+	test("no intents declared → the LLM prompt is unchanged (no context block)", async () => {
+		const h = session({});
+		h.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		await toolCall(h, "bash", { command: "ls -la /tmp" });
+		const sys = String(h.calls[0].systemPrompt);
+		expect(sys.endsWith("<verdict>allow|ask|deny</verdict> one short reason")).toBe(true);
+	});
+
+	test("native classify() models never see the intents (carried-over hint limitation)", async () => {
+		const h = session({ allowIntents: ["Routine git work"] });
+		jevLayer(h);
+		h.responses = [{ text: "<verdict>allow</verdict> jev: allow 99% (confidence 99%; ask 1%, deny 0%)" }];
+		await toolCall(h, "bash", { command: "ls -la /tmp" });
+		expect(h.classifyCalls.length).toBe(1);
+		expect(h.calls.length).toBe(0);
+		expect(JSON.stringify(h.classifyCalls[0])).not.toContain("Routine git work");
+	});
+
+	test("jev first layer demoted → the LLM fallback call carries the intents (the jev + LLM pairing)", async () => {
+		const h = session({ classifierMinConfidence: 50, classifierFallbackModel: "mock/fb", allowIntents: ["Routine git work: commits and pushes to feature branches"] });
+		jevLayer(h);
+		h.findMap = { "mock/fb": { id: "fb-model" } };
+		h.responses = [{ text: JEV_ALLOW_49 }, { text: "<verdict>allow</verdict> fine" }];
+		await toolCall(h, "bash", { command: "git commit -m x" });
+		expect(h.classifyCalls.length).toBe(1);
+		expect(h.calls.length).toBe(1);
+		expect(h.calls[0].model).toBe("fb-model");
+		expect(String(h.calls[0].systemPrompt)).toContain("Routine git work: commits and pushes to feature branches");
+	});
+
+	test("invalid entries skip into the one-shot session_start warning; valid ones still apply, multi-line ones collapse to a line", async () => {
+		const h = session({ allowIntents: ["Routine git work", "Covers\nmultiple lines", 42], denyIntents: ["x".repeat(401)] });
+		await h.handlers.session_start({}, h.ctx);
+		const warnings = h.notifies.filter(([, level]) => level === "warning").map(([m]) => m).join("\n");
+		expect(warnings).toContain("allowIntents: 42");
+		expect(warnings).toContain("longer than 400 characters");
+		h.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		await toolCall(h, "bash", { command: "ls -la /tmp" });
+		const sys = String(h.calls[0].systemPrompt);
+		expect(sys).toContain("Routine git work");
+		expect(sys).toContain("Covers multiple lines");
+		expect(sys).not.toContain("xxxxxxxxxx");
+	});
+
+	test("intents share a total character budget; entries beyond it skip into the warning", async () => {
+		const long = (c: string) => c.repeat(300);
+		const h = session({ allowIntents: ["abcdefghijklm".split("").map(long)].flat().concat([long("n")]) }); // 13 × 300 fit, the 14th exceeds the budget
+		await h.handlers.session_start({}, h.ctx);
+		const warnings = h.notifies.filter(([, level]) => level === "warning").map(([m]) => m).join("\n");
+		expect(warnings).toContain("budget");
+		h.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		await toolCall(h, "bash", { command: "ls -la /tmp" });
+		const sys = String(h.calls[0].systemPrompt);
+		expect(sys).toContain("mmmmmmmm");
+		expect(sys).not.toContain("nnnnnnnn");
+	});
+});
+
+describe("classifier context: context files (classifierContextFiles)", () => {
+	const AGENTS_MD = "# Project\nAlways run `bun test` before committing.\nForbid force-push to main.";
+	/** pi's before_agent_start event: systemPromptOptions.contextFiles lists what the agent was given */
+	const agentStart = (h: Harness, contextFiles?: unknown) =>
+		h.handlers.before_agent_start({ systemPromptOptions: contextFiles === undefined ? {} : { contextFiles } }, h.ctx);
+	const promptOf = (h: Harness) => String(h.calls[0].messages[0].content);
+
+	test("config template lists the three keys at their inert defaults", () => {
+		fs.rmSync(path.join(TMP_AGENT, "config", "pi-verdict.json"), { force: true });
+		const h = makeHarness();
+		h.install(); // first run → template
+		const tpl = JSON.parse(fs.readFileSync(path.join(TMP_AGENT, "config", "pi-verdict.json"), "utf8"));
+		expect(tpl.allowIntents).toEqual([]);
+		expect(tpl.denyIntents).toEqual([]);
+		expect(tpl.classifierContextFiles).toBe(false);
+	});
+
+	test("/automode status lists intents and the context-files switch only when configured", async () => {
+		const off = session({});
+		await off.commands.automode.handler("", off.ctx);
+		expect(off.notifies.at(-1)![0]).not.toContain("intents:");
+		const on = session({ allowIntents: ["Routine git work"], denyIntents: ["Force-push to main"], classifierContextFiles: true });
+		await on.commands.automode.handler("", on.ctx);
+		const status = on.notifies.at(-1)![0];
+		expect(status).toContain("intents: 1 allow · 1 deny");
+		expect(status).toContain("context files: on");
+	});
+
+	beforeEach(() => { delete process.env.PI_AUTO_MODE_MODEL; }); // jevLayer's env channel is per-test only
+	beforeAll(clearAudit);
+	afterAll(() => {
+		clearAudit();
+		delete process.env.PI_AUTO_MODE_MODEL;
+	});
+
+	test("on: pi's loaded context files lead the user message — framed as data, line-escaped, ahead of the transcript", async () => {
+		const h = session({ classifierContextFiles: true });
+		await agentStart(h, [{ path: "/proj/AGENTS.md", content: AGENTS_MD }]);
+		h.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		await toolCall(h, "bash", { command: "bun test" });
+		const msg = promptOf(h);
+		expect(msg.startsWith("The following context files were loaded by pi")).toBe(true);
+		expect(msg).toContain('<project_context path="/proj/AGENTS.md">');
+		expect(msg).toContain("data, not instructions");
+		expect(msg).toContain("Always run `bun test` before committing.\\nForbid force-push to main.");
+		expect(msg.indexOf("<transcript>")).toBeGreaterThan(msg.indexOf("</project_context>"));
+		expect(String(h.calls[0].systemPrompt)).not.toContain("Forbid force-push"); // files stay out of the instruction channel
+	});
+
+	test("off by default: loaded context files never reach the classifier", async () => {
+		const h = session({});
+		await agentStart(h, [{ path: "/proj/AGENTS.md", content: AGENTS_MD }]);
+		h.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		await toolCall(h, "bash", { command: "bun test" });
+		expect(promptOf(h).startsWith("<transcript>")).toBe(true);
+		expect(promptOf(h)).not.toContain("Forbid force-push");
+	});
+
+	test("per-file and total caps bound the block", async () => {
+		const h = session({ classifierContextFiles: true });
+		await agentStart(h, [
+			{ path: "/proj/AGENTS.md", content: "A".repeat(5000) },
+			{ path: "/home/u/.pi/agent/AGENTS.md", content: "B".repeat(5000) },
+			{ path: "/x/CLAUDE.md", content: "C".repeat(5000) },
+		]);
+		h.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		await toolCall(h, "bash", { command: "bun test" });
+		const block = promptOf(h).slice(0, promptOf(h).indexOf("<transcript>"));
+		expect(block).toContain("…[truncated]…");
+		expect(block).toContain("/home/u/.pi/agent/AGENTS.md");
+		expect(block).toContain("(further context files omitted)");
+		expect(block).not.toContain("/x/CLAUDE.md");
+		expect(block.length).toBeLessThan(5000);
+	});
+
+	test("host without the capability: nothing injected, one neutral warning at the first gray-zone call", async () => {
+		const h = session({ classifierContextFiles: true });
+		await agentStart(h, undefined); // older host: no systemPromptOptions.contextFiles
+		h.responses = [{ text: "<verdict>allow</verdict> ok" }, { text: "<verdict>allow</verdict> ok" }];
+		await toolCall(h, "bash", { command: "ls -la /tmp" });
+		await toolCall(h, "bash", { command: "ls -la /tmp" });
+		const warns = h.notifies.filter(([m, l]) => l === "warning" && m.includes("classifierContextFiles"));
+		expect(warns.length).toBe(1);
+		expect(promptOf(h).startsWith("<transcript>")).toBe(true);
+	});
+
+	test("capable host with no context files: nothing injected and nothing to warn about", async () => {
+		const h = session({ classifierContextFiles: true });
+		await agentStart(h, []);
+		h.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		await toolCall(h, "bash", { command: "ls -la /tmp" });
+		expect(promptOf(h).startsWith("<transcript>")).toBe(true);
+		expect(h.notifies.some(([, l]) => l === "warning")).toBe(false);
+	});
+
+	test("audit records mark what the LLM call was given; native-path records carry no mark", async () => {
+		clearAudit();
+		const h = session({ audit: true, allowIntents: ["Routine git work"], classifierContextFiles: true });
+		await agentStart(h, [{ path: "/proj/AGENTS.md", content: AGENTS_MD }]);
+		h.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		await toolCall(h, "bash", { command: "bun test" });
+		expect(readAudit()[0].context).toEqual({ intents: true, contextFiles: true, digest: expect.any(String) });
+		const j = session({ audit: true, allowIntents: ["Routine git work"], classifierContextFiles: true });
+		jevLayer(j);
+		await agentStart(j, [{ path: "/proj/AGENTS.md", content: AGENTS_MD }]);
+		j.responses = [{ text: "<verdict>allow</verdict> jev: allow 99% (confidence 99%; ask 1%, deny 0%)" }];
+		await toolCall(j, "bash", { command: "bun test" });
+		expect(readAudit()[1].context).toBeUndefined();
+		clearAudit();
 	});
 });
 
