@@ -6,3 +6,6 @@
 .baoyu-skills/
 .scratch/
 image-cards/
+# skills CLI: the tree it installs into and its lock file
+.agents/
+skills-lock.json
