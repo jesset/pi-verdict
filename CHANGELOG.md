@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [Unreleased]
+
+### Fixed
+- **bash path sensitivity**: Extend S0-S5 path grading to bash file operands (cat/head/tail/less/more/bat, the grep and jq/yq families). Closes the inconsistency where `read ~/.ssh/id_rsa` denied but `cat ~/.ssh/id_rsa` fell to classifier. File operand paths now undergo the same sensitivity check as file-tool paths. A leading search pattern or filter expression is not taken for a file (`grep credentials src`, `yq '.credentials.password' f` pass to the classifier), and flags and bare numbers are skipped. Measured on a 1287-command production corpus: two denies, both `cat ~/.ssh/config` — the calls the user had declined when asked — and no false deny. Known residual: only the first command of each `|`/`&`/`;`-separated segment is read; a heredoc-fed or `xargs`-wrapped reader falls to the classifier.
+
 ## [0.16.0] - 2026-10-30
 
 ### Security
