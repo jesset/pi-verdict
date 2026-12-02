@@ -146,10 +146,50 @@ interface RuleResult {
  *  that full-length matching stays fast on 200k-char adversarial shapes. */
 export const BASH_MAX_MATCH_LEN = 8192;
 
+/** Extract file operands from bash command for path sensitivity checking.
+ *  Covers commands that take file paths as positional arguments. */
+function extractBashFileOperands(command: string): string[] {
+	// Simple token extraction: split by whitespace and pipes
+	const segments = command.split(/\s*[|&;]\s*/).filter(s => s.trim());
+	const operands: string[] = [];
+
+	for (const segment of segments) {
+		const tokens = segment.trim().split(/\s+/);
+		if (tokens.length === 0) continue;
+
+		const cmd = path.basename(tokens[0]).toLowerCase();
+		const fileCommands = new Set(['cat', 'head', 'tail', 'less', 'more', 'bat', 'jq', 'yq', 'grep', 'egrep', 'fgrep', 'rg', 'ag']);
+
+		if (!fileCommands.has(cmd)) continue;
+
+		// Extract positional arguments (skip flags)
+		for (let i = 1; i < tokens.length; i++) {
+			const token = tokens[i];
+			if (token.startsWith('-')) continue; // Skip flags
+			operands.push(token);
+		}
+	}
+
+	return operands;
+}
+
 export function classifyBash(command: string, floorOn: boolean): RuleResult {
 	if (floorOn) {
 		for (const rule of BASH_DANGER_RULES) {
 			if (rule.pattern.test(command)) return { verdict: "deny", reason: `rule ${rule.id}: ${rule.reason}` };
+		}
+
+		// Check file operands for path sensitivity
+		const operands = extractBashFileOperands(command);
+		for (const operand of operands) {
+			const abs = path.resolve(process.cwd(), expandHome(operand));
+			const forms = rebuiltForms(abs);
+
+			// Check S0 (secrets/credentials)
+			const hitS0 = forms.some(f => S0_SECRET.some(r => r.test(f)));
+			if (hitS0) {
+				return { verdict: "deny", reason: `S0 credential file in bash operand: ${operand}` };
+			}
 		}
 	}
 	if (!command.trim()) return { verdict: "allow", reason: "empty command" };

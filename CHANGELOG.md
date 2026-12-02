@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [Unreleased]
+
+### Fixed
+- **bash path sensitivity**: Extend S0-S5 path grading to bash file operands (cat/head/tail/jq/grep families). Closes the inconsistency where `read ~/.ssh/id_rsa` denied but `cat ~/.ssh/id_rsa` fell to classifier. File operand paths now undergo the same sensitivity check as file-tool paths.
+
 ## [0.16.0] - 2026-10-30
 
 ### Security
