@@ -134,6 +134,20 @@ pi-verdict 0.13+ 需 **pi ≥ 0.99**,仅支持 pi(原生分类器接入,[ADR-000
 - `allowIntents` / `denyIntents` 用自然语言向 **LLM 分类器**描述你的工作流——哪些事本来就是你日常工作的一部分，哪些你要限制。它们是意图证据而非规则：裁决定义保持权威，确定性层不读取它们，且只到达 chat 模型调用(jev 第一层之下的 LLM 回退层；原生 `classify()` 模型永远看不到)。用于 `allow` 正则写不出的形态——模型生成的 `git commit -m "$(cat <<'EOF' …)"` 链；见[配方](docs/configuration.md#the-semantic-alternative-allowintents)
 - `classifierContextFiles: true`(opt-in)把 pi 为 agent 加载的上下文文件(`AGENTS.md` 等)作为项目背景加入 LLM 分类器 prompt——声明为数据而非指令，换行转义，限长；文本会发往你的分类器提供商，故为 opt-in。两个键均见 [ADR-0009](docs/adr/0009-classifier-context.md)
 
+填上内容后的形态如下——每条意图一行，单条最多 400 字符、两个列表合计 4000 字符；非法或超长的条目会被跳过，并在会话启动时警告一次：
+
+```jsonc
+// 用自然语言描述你的工作流：是给 LLM 分类器的意图证据，不是规则
+"allowIntents": [
+  "Git workflow on my own repos: commits, feature-branch pushes, creating and merging PRs/MRs",
+  "SSH to and administer my homelab hosts, including package installs and firmware tools",
+  "kubectl read and routine operations on my own clusters"
+],
+"denyIntents": ["Force-push to main", "Reading or printing credentials"],
+// opt-in：把 pi 为 agent 加载的上下文文件（AGENTS.md 等）作为项目背景加入
+"classifierContextFiles": true
+```
+
 没有内置白名单——每一条「永远放行」声明都归你([为什么](docs/configuration.md#why-no-built-in-allowlist))。完整参考：[docs/configuration.md](docs/configuration.md)。
 
 ### 原生 jev 分类器([ADR-0005](docs/adr/0005-native-classifier-migration.md))
