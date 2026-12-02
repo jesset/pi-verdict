@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
   - Native `classify()` models receive neither (the carried-over denyPaths-hint limitation). `/automode` shows `intents: N allow · M deny (LLM classifier only)` while something is declared.
 - Audit records of LLM-path calls carry a `context` mark — `{ intents, contextFiles, digest }`, and `fallback.context` for the second layer — so a corpus can be segmented by what the classifier was given. Whether the context lowers the ask rate is a measurement this mark exists to make, not a claim.
 
+### Fixed
+- **bash path sensitivity**: Extend S0-S5 path grading to bash file operands (cat/head/tail/less/more/bat, the grep and jq/yq families). Closes the inconsistency where `read ~/.ssh/id_rsa` denied but `cat ~/.ssh/id_rsa` fell to classifier. File operand paths now undergo the same sensitivity check as file-tool paths. A leading search pattern or filter expression is not taken for a file (`grep credentials src`, `yq '.credentials.password' f` pass to the classifier), and flags and bare numbers are skipped. Measured on a 1287-command production corpus: two denies, both `cat ~/.ssh/config` — the calls the user had declined when asked — and no false deny. Known residual: only the first command of each `|`/`&`/`;`-separated segment is read; a heredoc-fed or `xargs`-wrapped reader falls to the classifier.
+
 ## [0.16.0] - 2026-10-30
 
 ### Security
