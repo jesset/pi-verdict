@@ -36,6 +36,8 @@ A classifier `allow` means "consistent with policy and user intent as far as the
 
 The classifier receives only what it needs to judge: a condensed transcript (user messages + tool calls, **no tool results**), with the action under review pinned as the last line — hardened against forged-line injection (#22). When denyPaths are configured, the classifier gets an *existence hint* only — it never sees the path plaintext ([ADR-0002](./adr/0002-deny-paths-deterministic-ask.md)). This limits indirect prompt-injection surface without starving semantic adjudication.
 
+LLM (chat-path) calls may also carry **classifier context** ([ADR-0009](./adr/0009-classifier-context.md)), placed by trust level: the user's declared intents are the user's own statement from the self-protected config and join the system prompt — as evidence of intent, never permission; the context files pi loaded for the agent are agent-writable and may come from an untrusted checkout, so they are opt-in, stay out of the instruction channel, lead the user message framed as data, and are line-escaped like the transcript. Neither reaches a native `classify()` model, no deterministic layer reads either, and the verdict definitions stay authoritative.
+
 ### 7. Protected resources are matched by canonical identity
 
 Path decisions use canonical filesystem identity, not lexical strings: lexical + realpath dual-form matching (#20), case folding on case-insensitive filesystems, macOS firmlink prefixes (#21), relative/`~`/`$HOME`/env-var spellings, and ancestor-realpath reconstruction for not-yet-existing targets. A path that merely *looks* workspace-local is not trusted as workspace-local.

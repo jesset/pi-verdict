@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 ### Added
 
 - `/automode config` — prints the path of the user-rules config file. The file stays hand-edit-only (ADR-0001); edits apply to a new session.
+- Classifier context ([ADR-0009](docs/adr/0009-classifier-context.md)) — two opt-in keys give the **LLM (chat-path) classifier** background it could not infer from the transcript, both advisory (never rules: no deterministic layer reads them, the verdict definitions stay authoritative, the #71 carve-out is unchanged):
+  - `allowIntents` / `denyIntents` (default `[]`) — the user's workflow in plain words, appended to the system prompt of chat-model classifier calls (the fallback under a native first layer, or the first layer itself when it is an LLM). The semantic counterpart of `allow` regexes for shapes a regex cannot spell. Limits enforced at load with the one-shot warning channel: one line per entry, ≤ 400 characters each, 4000 across both lists.
+  - `classifierContextFiles` (default `false`) — the context files pi loaded for the agent (`AGENTS.md` and the like, from `before_agent_start` → `systemPromptOptions.contextFiles`, snapshotted per agent run) lead the LLM's user message as project background: framed as data, not instructions; every body line-escaped (#22), so no file can forge a transcript line; 2000 characters per file, 4000 across a run. Opt-in because the text goes to the classifier provider. On a host that exposes no context-file list the option is inert and says so once at the first gray-zone call.
+  - Native `classify()` models receive neither (the carried-over denyPaths-hint limitation). `/automode` shows `intents: N allow · M deny (LLM classifier only)` while something is declared.
+- Audit records of LLM-path calls carry a `context` mark — `{ intents, contextFiles, digest }`, and `fallback.context` for the second layer — so a corpus can be segmented by what the classifier was given. Whether the context lowers the ask rate is a measurement this mark exists to make, not a claim.
 
 ## [0.16.0] - 2026-10-30
 
