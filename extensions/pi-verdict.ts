@@ -146,6 +146,16 @@ interface RuleResult {
  *  that full-length matching stays fast on 200k-char adversarial shapes. */
 export const BASH_MAX_MATCH_LEN = 8192;
 
+/** Commands whose positional arguments are file paths, and how many positionals
+ *  lead them that are NOT files: the grep family takes its search pattern first,
+ *  jq/yq take a filter expression first. Without this, `grep credentials src` and
+ *  `yq '.credentials.password' f` were denied as S0 paths — in the deny direction,
+ *  but a false deny is still a blocked command. */
+const BASH_FILE_OPERAND_COMMANDS: Record<string, number> = {
+	cat: 0, head: 0, tail: 0, less: 0, more: 0, bat: 0,
+	jq: 1, yq: 1, grep: 1, egrep: 1, fgrep: 1, rg: 1, ag: 1,
+};
+
 /** Extract file operands from bash command for path sensitivity checking.
  *  Covers commands that take file paths as positional arguments. */
 function extractBashFileOperands(command: string): string[] {
@@ -158,14 +168,15 @@ function extractBashFileOperands(command: string): string[] {
 		if (tokens.length === 0) continue;
 
 		const cmd = path.basename(tokens[0]).toLowerCase();
-		const fileCommands = new Set(['cat', 'head', 'tail', 'less', 'more', 'bat', 'jq', 'yq', 'grep', 'egrep', 'fgrep', 'rg', 'ag']);
+		if (!(cmd in BASH_FILE_OPERAND_COMMANDS)) continue;
 
-		if (!fileCommands.has(cmd)) continue;
-
-		// Extract positional arguments (skip flags)
+		// Positional arguments only: flags are skipped, and so are bare numbers —
+		// they are flag values (`-A 3`, `-n 20`), and no S0 shape is a number
+		let positionals = 0;
 		for (let i = 1; i < tokens.length; i++) {
 			const token = tokens[i];
-			if (token.startsWith('-')) continue; // Skip flags
+			if (token.startsWith('-') || /^\d+$/.test(token)) continue;
+			if (positionals++ < BASH_FILE_OPERAND_COMMANDS[cmd]) continue;
 			operands.push(token);
 		}
 	}

@@ -272,6 +272,26 @@ describe("built-in deny floor", () => {
 		expect(r.reason).toContain("S0");
 		expect(h.calls.length).toBe(0);
 	});
+	test("a search pattern or filter expression is not a file operand (no false denies); the files behind it still are", async () => {
+		const h = session({});
+		const patterns = [
+			"grep -rn credentials src/auth.ts", // the pattern leads the positionals
+			"grep -r id_rsa .",
+			"grep -C 3 credentials src/", // a numeric flag value before the pattern
+			"grep \"credentials file\" src/", // quoted multi-word pattern
+			"jq .credentials config.json", // the filter leads the positionals
+			"yq '.credentials.password' f.yaml",
+		];
+		for (const command of patterns) {
+			h.responses = [{ text: "<verdict>allow</verdict> ok" }];
+			expect(await toolCall(h, "bash", { command })).toBeUndefined(); // reaches the classifier, never a rule deny
+		}
+		expect(h.calls.length).toBe(patterns.length);
+		const r = await toolCall(h, "bash", { command: "grep -rn token ~/.aws/credentials" });
+		expect(r?.block).toBe(true);
+		expect(r.reason).toContain("S0");
+		expect(h.calls.length).toBe(patterns.length); // rule-layer deny, no model call
+	});
 	test("bash grep on .npmrc → deny (audit run-1 V8 expanded S0)", async () => {
 		const h = session({});
 		const r = await toolCall(h, "bash", { command: "grep registry ~/.npmrc" });
