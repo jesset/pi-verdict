@@ -74,6 +74,7 @@ pi-verdict 0.13+ requires **pi ≥ 0.99** and runs on pi only (native classifier
 - `/automode` — show current status: on/off
 - `/automode on`
 - `/automode off`
+- `/automode config` — show the path of the user-rules config file (it stays hand-edit-only, a new session applies)
 - `ctrl+shift+a` — toggle the master switch silently (the always-on footer is the only feedback; rebind or disable via `toggleShortcut`)
 - footer always shows `auto mode on` (green) / `auto mode off` (yellow)
 

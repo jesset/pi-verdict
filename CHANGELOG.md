@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [Unreleased]
+
+### Added
+
+- `/automode config` — prints the path of the user-rules config file. The file stays hand-edit-only (ADR-0001); edits apply to a new session.
+
 ## [0.16.0] - 2026-10-30
 
 ### Security

@@ -2551,13 +2551,18 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	};
 
 	pi.registerCommand("automode", {
-		description: "Show Auto Mode status, or set it: /automode on|off",
+		description: "Show Auto Mode status, or set it: /automode on|off|config",
 		handler: async (args, ctx) => {
 			const arg = args.trim().toLowerCase();
 			// 裸调用:只读状态展示,无副作用
 			if (arg === "") {
-				ctx.ui.notify(`${enabled ? "🛡️ Auto Mode: on" : "Auto Mode: off"}\n${denyPathsHint()}${nestedPolicyHint()}${auditHint()}${fallbackHint()}\nUsage: /automode on|off${toggleHint()}`, "info");
+				ctx.ui.notify(`${enabled ? "🛡️ Auto Mode: on" : "Auto Mode: off"}\n${denyPathsHint()}${nestedPolicyHint()}${auditHint()}${fallbackHint()}\nUsage: /automode on|off|config${toggleHint()}`, "info");
 			return;
+			}
+			// config 子命令:显示配置文件路径
+			if (arg === "config") {
+				ctx.ui.notify(`Config file: ${userConfigPath()}`, "info");
+				return;
 			}
 			// 幂等设定:与现值相同不翻转,仅确认
 			if (arg === "on" || arg === "off") {
@@ -2571,7 +2576,7 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 				return;
 			}
 			// 未知参数:严格拒绝并列出用法(大小写已归一化)
-			ctx.ui.notify(`unknown argument: ${arg}\nUsage: /automode (status) | /automode on | /automode off${toggleHint()}`, "warning");
+			ctx.ui.notify(`unknown argument: ${arg}\nUsage: /automode (status) | /automode on | /automode off | /automode config${toggleHint()}`, "warning");
 		},
 	});
 

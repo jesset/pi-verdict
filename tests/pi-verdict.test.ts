@@ -1082,6 +1082,14 @@ describe("/automode command", () => {
 		expect(h.notifies.at(-1)![0]).toContain("unknown argument");
 		expect(h.notifies.at(-1)![1]).toBe("warning");
 	});
+	test("config subcommand shows config file path", async () => {
+		const h = session({});
+		await h.commands.automode.handler("config", h.ctx);
+		const notify = h.notifies.at(-1)!;
+		expect(notify[0]).toContain("Config file:");
+		expect(notify[0]).toContain("pi-verdict.json");
+		expect(notify[1]).toBe("info");
+	});
 });
 
 // ── 6.5 toggle 快捷键(#15:默认 ctrl+shift+a,可配可禁用)──

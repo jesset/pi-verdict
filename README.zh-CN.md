@@ -74,6 +74,7 @@ pi-verdict 0.13+ 需 **pi ≥ 0.99**,仅支持 pi(原生分类器接入,[ADR-000
 - `/automode` —— 显示当前状态：开/关
 - `/automode on`
 - `/automode off`
+- `/automode config` —— 显示用户规则配置文件的路径(该文件仅限手工编辑,新会话生效)
 - `ctrl+shift+a` —— 静默切换主开关(footer 始终显示为唯一反馈；键位可经 `toggleShortcut` 重绑或禁用)
 - footer 恒显 `auto mode on`(绿色)/ `auto mode off`(黄色)
 
