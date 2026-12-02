@@ -134,6 +134,20 @@ pi-verdict 0.13+ requires **pi ≥ 0.99** and runs on pi only (native classifier
 - `allowIntents` / `denyIntents` describe your workflow in plain words for the **LLM classifier** — what normally belongs in your work, what you want restricted. They are evidence of intent, never rules: the verdict definitions stay authoritative, no deterministic layer reads them, and they reach chat-model calls only (the LLM fallback under a jev first layer; never a native `classify()` model). The regex-alternative for shapes an `allow` regex cannot spell — a model-written `git commit -m "$(cat <<'EOF' …)"` chain; see the [recipes](docs/configuration.md#the-semantic-alternative-allowintents)
 - `classifierContextFiles: true` (opt-in) adds the context files pi loaded for the agent (`AGENTS.md` and the like) to LLM classifier prompts as project background — framed as data, not instructions, line-escaped, size-capped; the text goes to your classifier provider, hence opt-in. Both keys: [ADR-0009](docs/adr/0009-classifier-context.md)
 
+Filled in, the three keys look like this — one line per intent, at most 400 characters each and 4000 across both lists; invalid or over-long entries are skipped with a one-time warning at session start:
+
+```jsonc
+// your workflow in plain words: evidence of intent for the LLM classifier, never rules
+"allowIntents": [
+  "Git workflow on my own repos: commits, feature-branch pushes, creating and merging PRs/MRs",
+  "SSH to and administer my homelab hosts, including package installs and firmware tools",
+  "kubectl read and routine operations on my own clusters"
+],
+"denyIntents": ["Force-push to main", "Reading or printing credentials"],
+// opt-in: add the context files pi loaded for the agent (AGENTS.md and the like) as project background
+"classifierContextFiles": true
+```
+
 No built-in allowlist — every "always allow" claim is yours ([why](docs/configuration.md#why-no-built-in-allowlist)). Full reference: [docs/configuration.md](docs/configuration.md).
 
 ### Native jev classifier ([ADR-0005](docs/adr/0005-native-classifier-migration.md))
