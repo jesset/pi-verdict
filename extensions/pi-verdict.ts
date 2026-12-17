@@ -2053,7 +2053,7 @@ function collectTranscriptParts(host: PipelineHost): { userLines: string[]; tool
 			if (text.trim()) userLines.push(`User: ${transcriptSafe(text)}`);
 		} else if (msg.role === "assistant") {
 			for (const block of msg.content) {
-				if (block.type === "toolCall") toolLines.push(toolCallLine(block.name, block.arguments as Record<string, unknown>));
+				if (block.type === "toolCall") toolLines.push(redactString(toolCallLine(block.name, block.arguments as Record<string, unknown>)));
 			}
 		}
 	}
@@ -2511,6 +2511,8 @@ export interface AuditRecord {
 	demoted?: true;
 	/** #63/#67: second-layer outcome when the fallback was consulted. */
 	fallback?: FallbackAudit;
+	/** Preserved first-layer failure diagnostic when an enforcing fallback rescues a fail-closed call (#71). */
+	firstLayerError?: string;
 	/** ADR-0009: what the first-layer LLM (chat) call was given beyond the standing
 	 *  prompt — absent on native-path and rule/protected-path records. */
 	context?: ContextAudit;
@@ -2535,13 +2537,17 @@ function redactionFingerprint(secret: string): string {
  *  query). The URL value class also excludes `/` (RFC 3986 userinfo forbids it —
  *  and it keeps `host:8080/path@…` port shapes out of the password slot). */
 const REDACT_CONTEXT_RULES: ReadonlyArray<{ re: RegExp; build: (...m: string[]) => string }> = [
-	{ re: /(https?:\/\/[^/\s:@]+:)([^@/\s<]{8,})(?=@)/g, build: (...m) => `${m[1]}<redacted:url#${redactionFingerprint(m[2])}>` },
-	{ re: /(-u\s+"?)([^:\s"<]+):([^"\s<]{8,})(")/g, build: (...m) => `${m[1]}${m[2]}:<redacted:basic#${redactionFingerprint(m[3])}>${m[4]}` },
-	{ re: /(-u\s+)([^:\s"<]+):([^"\s<]{8,})/g, build: (...m) => `${m[1]}${m[2]}:<redacted:basic#${redactionFingerprint(m[3])}>` },
+	{ re: /((?:https?|postgres(?:ql)?|mysql|mariadb|rediss?|mongodb(?:\+srv)?|amqps?|s?ftp|ssh|ldaps?):\/\/[^/\s:@]*:)([^@/\s<]{8,})(?=@)/gi, build: (...m) => `${m[1]}<redacted:url#${redactionFingerprint(m[2])}>` },
+	{ re: /((?:-u|--user(?:=|\s+))\s*["']?)([^:\s"'<]+):([^"'\s<]{8,})(["'])/g, build: (...m) => `${m[1]}${m[2]}:<redacted:basic#${redactionFingerprint(m[3])}>${m[4]}` },
+	{ re: /((?:-u|--user(?:=|\s+))\s*)([^:\s"'<]+):([^"'\s<]{8,})/g, build: (...m) => `${m[1]}${m[2]}:<redacted:basic#${redactionFingerprint(m[3])}>` },
+	{ re: /(\bauthorization\s*:\s*(?:basic|token)\s+)([A-Za-z0-9._~+/=-]{8,})/gi, build: (...m) => `${m[1]}<redacted:header#${redactionFingerprint(m[2])}>` },
+	{ re: /(\b(?:x-api-key|api-key|private-token|x-auth-token|x-access-token|x-secret-key)\s*:\s*)([^\s"'<;]{8,})/gi, build: (...m) => `${m[1]}<redacted:header#${redactionFingerprint(m[2])}>` },
+	{ re: /(\bcookie\s*:\s*)([^"'\r\n<]{8,})/gi, build: (...m) => `${m[1]}<redacted:header#${redactionFingerprint(m[2])}>` },
+	{ re: /("(?:[A-Za-z0-9_]*(?:_?key|_?token|_?secret|_?password|_?passwd|_?credentials?)|apikey|token|secret|password)"\s*:\s*")([^"\\<]{8,})(")/gi, build: (...m) => `${m[1]}<redacted:json#${redactionFingerprint(m[2])}>${m[3]}` },
 	// query runs before env: a `?token=…` param belongs to the query tag; the env
 	// bare-name branch (TOKEN/APIKEY/SECRET) then only sees non-query positions
 	{ re: /([?&](?:token|apikey|api_key|access_token|client_secret|signature|sig)=)([^&\s"'#<>]{8,})/gi, build: (...m) => `${m[1]}<redacted:query#${redactionFingerprint(m[2])}>` },
-	{ re: /\b([A-Za-z_][A-Za-z0-9_]*(?:_KEY|_TOKEN|_SECRET|_PASSWORD|_CREDENTIALS?)|APIKEY|TOKEN|SECRET)(=)("[^"<]{8,}"|[^\s"<&;]{8,})/gi, build: (...m) => `${m[1]}${m[2]}<redacted:env#${redactionFingerprint(m[3].replace(/^"|"$/g, ""))}>` },
+	{ re: /\b([A-Za-z_][A-Za-z0-9_]*(?:_KEY|_TOKEN|_SECRET|_PASSWORD|_CREDENTIALS?)|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD)(=)("[^"<]{8,}"|'[^'<]{8,}'|[^\s"'<&;]{8,})/gi, build: (...m) => `${m[1]}${m[2]}<redacted:env#${redactionFingerprint(m[3].replace(/^["']|["']$/g, ""))}>` },
 	{ re: /(\bbearer\s+)([A-Za-z0-9._~+/=-]{8,})/gi, build: (...m) => `${m[1]}<redacted:bearer#${redactionFingerprint(m[2])}>` },
 ];
 
@@ -2554,9 +2560,15 @@ const REDACT_CONTEXT_RULES: ReadonlyArray<{ re: RegExp; build: (...m: string[]) 
  *  password raw. All patterns are character classes + bounded/greedy
  *  quantifiers — no nested quantifiers, no backtrack blowup. */
 const REDACT_TOKEN_SHAPES: ReadonlyArray<{ type: string; re: RegExp }> = [
+	{ type: "pem", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g },
 	{ type: "jwt", re: /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}/g },
 	{ type: "github_pat", re: /github_pat_[A-Za-z0-9_]{22,}/g },
 	{ type: "gh", re: /gh[posur]_[A-Za-z0-9]{30,}/g },
+	{ type: "gitlab_pat", re: /glpat-[A-Za-z0-9_-]{15,}/g },
+	{ type: "npm", re: /\bnpm_[A-Za-z0-9]{20,}/g },
+	{ type: "pypi", re: /\bpypi-[A-Za-z0-9_-]{20,}/g },
+	{ type: "stripe", re: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/g },
+	{ type: "hf", re: /\bhf_[A-Za-z0-9]{20,}/g },
 	{ type: "sk-ant", re: /sk-ant-[A-Za-z0-9_-]{20,}/g },
 	{ type: "sk", re: /sk-[A-Za-z0-9][A-Za-z0-9_-]{15,}/g },
 	{ type: "pk", re: /pk-[A-Za-z0-9][A-Za-z0-9_-]{15,}/g },
@@ -2576,25 +2588,69 @@ function redactString(s: string): string {
 	return out;
 }
 
-/** Audit redaction: recursively processes every string value of the record
- *  (input/actionLine/transcript/reason/fallback…), returning a fresh tree and
- *  never mutating the caller's object (pendingAudit is spread later for the
- *  userAnswer finalize). Exotic objects (Date, …) pass through untouched —
- *  JSON.stringify keeps authority over their serialization. Applies to the
- *  persisted copy only — the adjudication pipeline and the classifier input
- *  keep the raw text: the fact that a command carries a secret is itself an
- *  adjudication signal (ADR-0007). */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+/** Iterative audit redaction: processes every string value in nested plain objects
+ *  and arrays using an explicit stack (no call-stack limit on 30k+ deep payloads),
+ *  returning a fresh tree without mutating the caller's object. Exotic objects
+ *  (Date, …) pass through untouched. Applies to persisted audit records and
+ *  historical transcript lines; the current action under review stays raw. */
 export function redactSecrets<T>(value: T): T {
 	if (typeof value === "string") return redactString(value) as T;
-	if (Array.isArray(value)) return value.map((v) => redactSecrets(v)) as T;
-	if (value !== null && typeof value === "object") {
-		const proto = Object.getPrototypeOf(value);
-		if (proto !== Object.prototype && proto !== null) return value;
-		const out: Record<string, unknown> = {};
-		for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = redactSecrets(v);
-		return out as T;
+	if (!Array.isArray(value) && !isPlainObject(value)) return value;
+
+	const root: unknown = Array.isArray(value) ? new Array(value.length) : {};
+	const seen = new WeakMap<object, unknown>([[value as object, root]]);
+	const stack: Array<{ src: unknown; dst: unknown }> = [{ src: value, dst: root }];
+
+	while (stack.length > 0) {
+		const { src, dst } = stack.pop()!;
+		if (Array.isArray(src)) {
+			const dstArr = dst as unknown[];
+			for (let i = 0; i < src.length; i++) {
+				const v = src[i];
+				if (typeof v === "string") {
+					dstArr[i] = redactString(v);
+				} else if (Array.isArray(v) || isPlainObject(v)) {
+					const cached = seen.get(v as object);
+					if (cached !== undefined) {
+						dstArr[i] = cached;
+					} else {
+						const child: unknown = Array.isArray(v) ? new Array(v.length) : {};
+						seen.set(v as object, child);
+						dstArr[i] = child;
+						stack.push({ src: v, dst: child });
+					}
+				} else {
+					dstArr[i] = v;
+				}
+			}
+		} else {
+			const dstObj = dst as Record<string, unknown>;
+			for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+				if (typeof v === "string") {
+					dstObj[k] = redactString(v);
+				} else if (Array.isArray(v) || isPlainObject(v)) {
+					const cached = seen.get(v as object);
+					if (cached !== undefined) {
+						dstObj[k] = cached;
+					} else {
+						const child: unknown = Array.isArray(v) ? new Array(v.length) : {};
+						seen.set(v as object, child);
+						dstObj[k] = child;
+						stack.push({ src: v, dst: child });
+					}
+				} else {
+					dstObj[k] = v;
+				}
+			}
+		}
 	}
-	return value;
+	return root as T;
 }
 
 /** Audit sink (#54): append-only and fail-soft (the first write failure surfaces
@@ -2609,29 +2665,16 @@ export class AuditLog {
 		// sessionId comes from the host with no shape guarantee: narrow to a safe filename charset
 		const file = path.join(this.dir, `${record.sessionId.replace(/[^a-zA-Z0-9_-]/g, "_")}.jsonl`);
 		try {
-			fs.mkdirSync(this.dir, { recursive: true });
-			// ADR-0007: redact the persisted copy only (new tree — the caller's
-			// pendingAudit object is spread later for the userAnswer finalize);
-			// a redaction failure fails open: record integrity over hygiene
+			fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
 			let persisted: AuditRecord = record;
 			if (this.redact) {
 				try {
 					persisted = redactSecrets(record);
 				} catch {
-					// Recursion depth exceeded (audit run-1): failing open here
-					// persisted the raw record — the exact secret the redaction
-					// exists to scrub. Fall back to serialize-then-redact: a flat
-					// string has no structure to recurse into (the JSON scalars
-					// survive the round-trip untouched; serializer stack depth
-					// exceeds the recursive redactor's by ~2x on every supported
-					// runtime). Only if serialization too fails does the
-					// record-integrity-over-hygiene stance apply.
-					try {
-						persisted = JSON.parse(redactString(JSON.stringify(record))) as AuditRecord;
-					} catch { /* fail-open: record integrity over hygiene */ }
+					/* fail-open: record integrity over hygiene */
 				}
 			}
-			fs.appendFileSync(file, JSON.stringify(persisted) + "\n");
+			fs.appendFileSync(file, JSON.stringify(persisted) + "\n", { mode: 0o600 });
 		} catch (err) {
 			if (!this.warned) {
 				this.warned = true;
@@ -2941,6 +2984,7 @@ export async function adjudicate(
 		// carries the applied verdict; a shadow rescue (no effective) keeps the deny.
 		const effAskHeadless = eff?.verdict === "ask" && !env.hasUI;
 		const fcRecord = buildRecord({ verdict: eff ? (effAskHeadless ? "deny" : eff.verdict) : "deny", reason: eff?.reason ?? reason, source: "fail-closed", degraded: effAskHeadless }, null);
+		if (eff) fcRecord.firstLayerError = reason;
 		if (cascade.fb) fcRecord.fallback = cascade.fb;
 		if (eff?.verdict === "ask" && env.hasUI) {
 			return { verdict: "ask", reason: eff.reason, source: eff.source, degraded: false, ...(state.audit ? { pendingAudit: fcRecord } : {}) };
@@ -2973,6 +3017,7 @@ export async function adjudicate(
 	const appliedAskHeadless = !env.hasUI && effVerdict === "ask";
 	const fcRescued = cascade.effective !== undefined && outcome.source === "fail-closed";
 	const grayRecord = buildRecord({ verdict: appliedAskHeadless ? "deny" : fcRescued ? effVerdict : outcome.verdict, reason: fcRescued ? effReason : outcome.reason, source: outcome.source, degraded: appliedAskHeadless }, outcome.auditRaw ?? null);
+	if (fcRescued) grayRecord.firstLayerError = outcome.reason;
 	if (outcome.context) grayRecord.context = outcome.context;
 	if (cascade.demoted) grayRecord.demoted = true;
 	if (cascade.fb) grayRecord.fallback = cascade.fb;

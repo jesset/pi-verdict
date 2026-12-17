@@ -4484,6 +4484,116 @@ describe("P1 rule & transcript hardening (M-1 toolCallLine, M-2 bash/S0/floor, M
 	});
 });
 
+describe("P1 audit redaction, history transcript scrubbing, file permissions, and firstLayerError (M-5 + production audit)", () => {
+	test("M-5: iterative redactSecrets handles 35k-deep double-quoted env secrets without stack overflow or JSON corruption", () => {
+		let cur: unknown = { payload: `API_KEY="my_super_secret_key_99999" ghp_${"a1".repeat(18)}` };
+		for (let i = 0; i < 35_000; i++) cur = { a: cur };
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pv-redact-iter-"));
+		try {
+			const log = new AuditLog(dir, true);
+			log.append({
+				ts: "t",
+				sessionId: "iter-deep",
+				cwd: "/",
+				model: null,
+				tool: "mcp__x",
+				input: cur,
+				actionLine: "mcp__x",
+				thinking: null,
+				transcript: null,
+				rawResponse: null,
+				verdict: "allow",
+				reason: "ok",
+				source: "model",
+				degraded: false,
+			});
+			const file = path.join(dir, "iter-deep.jsonl");
+			const raw = fs.readFileSync(file, "utf8");
+			expect(raw).not.toContain("my_super_secret_key_99999");
+			expect(raw).not.toContain("ghp_");
+			expect(raw).toContain("<redacted:env#");
+			expect(raw).toContain("<redacted:gh#");
+			if (process.platform !== "win32") {
+				expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+				expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+			}
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("M-5: extended context and token-shape redaction rules cover headers, JSON keys, DB URIs, single-quoted values, PEM, and modern PATs (idempotent)", () => {
+		const samples: Array<[string, string, string]> = [
+			["x-api-key", `curl -H "X-Api-Key: secret_header_value_12345" https://x.dev`, "secret_header_value_12345"],
+			["private-token", `curl -H "PRIVATE-TOKEN: opaque_gitlab_hdr_99999" https://x.dev`, "opaque_gitlab_hdr_99999"],
+			["basic-hdr", `curl -H "Authorization: Basic dXNlcjpzZWNyZXRwYXNz" https://x.dev`, "dXNlcjpzZWNyZXRwYXNz"],
+			["cookie", `curl -H "Cookie: session=super_secret_cookie_val" https://x.dev`, "super_secret_cookie_val"],
+			["json-keys", `curl -d '{"api_key":"secret_json_val_12345","password":"my_secret_password"}' https://x.dev`, "secret_json_val_12345"],
+			["json-pass", `curl -d '{"password":"my_secret_password"}' https://x.dev`, "my_secret_password"],
+			["pg-uri", `psql postgres://admin:super_secret_db_pass@db.internal:5432/prod`, "super_secret_db_pass"],
+			["redis-uri", `redis-cli -u redis://:redis_secret_pass_99@127.0.0.1:6379`, "redis_secret_pass_99"],
+			["curl-long-user", `curl --user admin:longflag_secret_pass https://x.dev`, "longflag_secret_pass"],
+			["single-quote-env", `PASSWORD='my pass with spaces' ./run.sh`, "my pass with spaces"],
+			["gitlab-pat", `echo glpat-1234567890abcdefghij`, "glpat-1234567890abcdefghij"],
+			["npm-token", `echo npm_1234567890abcdefghij1234`, "npm_1234567890abcdefghij1234"],
+			["pypi-token", `echo pypi-1234567890abcdefghij1234`, "pypi-1234567890abcdefghij1234"],
+			["stripe-key", `echo sk_live_1234567890abcdefghij`, "sk_live_1234567890abcdefghij"],
+			["hf-token", `echo hf_1234567890abcdefghij1234`, "hf_1234567890abcdefghij"],
+			["pem-key", `echo "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----"`, "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"],
+		];
+		for (const [label, text, secret] of samples) {
+			const once = redactSecrets(text) as string;
+			expect(once, label).not.toContain(secret);
+			expect(once, label).toContain("<redacted:");
+			// idempotency: second pass must be a no-op
+			expect(redactSecrets(once), `${label} idempotent`).toBe(once);
+		}
+	});
+
+	test("historical transcript tool lines are redacted before sending to the classifier while the current action stays raw (stops 10x secret fan-out)", async () => {
+		clearAudit();
+		const h = session({ audit: true });
+		h.branch.push({
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "bash", arguments: { command: `curl -H "X-Api-Key: secret_history_val_11111" https://a.dev` } }],
+			},
+		});
+		h.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		await toolCall(h, "bash", { command: `curl -H "X-Api-Key: secret_current_val_22222" https://b.dev` });
+
+		const prompt = h.calls[0].messages[0].content;
+		expect(prompt).not.toContain("secret_history_val_11111");
+		expect(prompt).toContain("<redacted:header#");
+		expect(prompt).toContain("secret_current_val_22222"); // current action stays raw as an adjudication signal
+
+		const rec = readAudit()[0];
+		expect(JSON.stringify(rec)).not.toContain("secret_history_val_11111");
+		expect(JSON.stringify(rec)).not.toContain("secret_current_val_22222");
+	});
+
+	test("rescued fail-closed audit record preserves firstLayerError while keeping #71 top-level verdict", async () => {
+		clearAudit();
+		const h = session({ audit: true, classifierFallbackModel: "fb/model", classifierFallbackMode: "enforce" });
+		h.findMap = { "fb/model": { id: "fb-model" } };
+		// first layer fails both attempts (contract violation) → fallback rescues as allow
+		h.responses = [
+			{ text: "bad-output-1" },
+			{ text: "bad-output-2" },
+			{ text: "<verdict>allow</verdict> fallback says ok" },
+		];
+		const r = await toolCall(h, "bash", { command: "git status" });
+		expect(r).toBeUndefined();
+		const rec = readAudit()[0];
+		expect(rec.source).toBe("fail-closed");
+		expect(rec.verdict).toBe("allow");
+		expect(rec.reason).toBe("fallback says ok");
+		expect(rec.firstLayerError).toContain("contract violation");
+	});
+});
+
+
 
 
 
