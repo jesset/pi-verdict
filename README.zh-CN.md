@@ -262,9 +262,9 @@ tool_call
 ## 状态与限制
 
 - 设计上在你的操作面无内置白名单(见[绕过测试](research/rule-layer-security-audit.md)与[用户自定义规则](#用户自定义规则pi-verdictjson)；唯一内置放行是 pi 自身的 subagent-artifacts 子树、仅限 headless,[ADR-0008](docs/adr/0008-agentdir-sessions-write-exemption.md))；allow 配置为空时大多数命令进分类器 —— 延迟敏感可 `--auto-mode-model` 指向轻量模型
-- 路径敏感度 floor(S0–S5)作用于文件类工具与 bash 文件操作数：`cat ~/.ssh/id_rsa` 与 `read ~/.ssh/id_rsa` 同在 S0 拦截。操作数提取覆盖 cat/head/tail/less/more/bat 以及 grep 族、jq/yq 族的文件位置参数(开头的搜索模式或过滤器表达式不视为文件——`grep credentials src` 不会被拦截)，选项与裸数字跳过。诚实的残余缺口：提取器只读取按 `|`/`&`/`;` 切分后每段的第一个命令——多行脚本后续行上的文件读取命令(heredoc 喂给 `bash <<EOF` 的正文)、`xargs` 之后的命令、或其他命令的参数均不被看到，回落到分类器
-- 对 scope 工具(`grep`/`find`/`ls`)，S0 floor 约束的是**整个搜索子树**而非仅命名根：搜索范围覆盖 S0 材料(如省略 path 的 grep 其 cwd 含 `.env`)即被 floor 拦截。子树扫描有界——BFS、深度 ≤ 8、≤ 500 个条目、跳过 `node_modules`/`.git`、不跟随符号链接——超出界限或藏在符号链接目录后的 S0 文件逃过扫描、回落分类器
-- MCP 与自定义工具：自保护层对其 input 的每个字符串值扫描受保护集合(verdicts 记录、门禁自身文件)，命中即 deny——deny 方向过近似，输入字段仅**提及**受保护路径形态也会被拦;`ignoreTools` 无法削弱(layer 0 先于一切豁免)
+- 路径敏感度 floor(S0–S5)作用于文件类工具(与宿主对齐 `@` 前缀、`file://` URL 和 Unicode 空格归一化)与 bash 文件操作数：`cat ~/.ssh/id_rsa` 与 `read ~/.ssh/id_rsa` 同在 S0 拦截；项目内可执行入口(`.git/hooks|config|modules`、`.gitmodules`、`.pi/extensions`、`.pi/npm`、`.pi/settings.json`)写入命中 S3 拦截。bash 操作数提取按未加引号的 `|`/`&`/`;`/换行切分、剥离引号、展开常见前缀(`env`/`command`/`nice`/`nohup`/`time`/`exec`/`timeout`)、检查 `<` 输入重定向与 `-f`/`--file` 参数并跳过带值选项(`rg -g "*.ts" credentials src/` 不会误拦)。残余缺口：heredoc 正文(`bash <<EOF`)、`xargs` 之后或动态拼接的读取命令仍回落分类器
+- 对 scope 工具(`grep`/`find`/`ls`)，S0 floor 约束的是**整个搜索子树**而非仅命名根：搜索范围覆盖 S0 材料(如省略 path 的 grep 其 cwd 含 `.env`)即被 floor 拦截。子树扫描有界(BFS、深度 ≤ 8、≤ 500 个条目、跳过 `node_modules`/`.git`、不跟随符号链接)，触达深度或条目上限时按 fail-closed 降级为 `gray` 交分类器裁决，不再静默规则放行
+- MCP 与自定义工具：自保护层迭代扫描嵌套对象与数组中的所有字符串值(含 verdicts 祖先子树检查、门禁自身文件与内嵌路径/URI 提取)，命中即 deny；`ignoreTools` 无法削弱(layer 0 先于一切豁免)
 - Windows 下内置 floor 仅覆盖 bash 形态模式——PowerShell 原生危险命令(`Remove-Item -Recurse -Force`、`Invoke-Expression`、`Set-ExecutionPolicy` 等)依赖分类器兜底(fail-closed)
 - macOS 下 per-user 临时目录(`$TMPDIR`,`/var/folders/…/T` confstr 目录)豁免于系统目录 floor:读零成本放行,写按普通项目外写交分类器裁决。豁免锚定运行时解析的 confstr 族——手工设置 `TMPDIR` 不会解除任何保护;`/var/tmp`(POSIX 共享临时目录)维持拦截;真实形态逃逸临时树的符号链接拼写仍命中 S1
 - 分类器上下文([ADR-0009](docs/adr/0009-classifier-context.md))仅作用于 LLM 路径:`allowIntents`/`denyIntents` 与 opt-in 的上下文文件永不到达原生 `classify()` 模型(与 denyPaths 存在性话术相同的既有局限)，也不绕过 #71 例外——第一层被降级的 deny 或 ask，即使 LLM 层判 allow，仍会交给你确认。上下文能否降低你的 ask 率是一个待测量的问题，不是既成承诺:审计的 `context` 标记正是为让语料能回答它而存在

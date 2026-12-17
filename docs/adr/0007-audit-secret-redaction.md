@@ -31,3 +31,13 @@ Replacement form: `<redacted:type#sha256-8-hex>` — type tag (which family) plu
 - **Scope is the audit face only**: pi's native session transcripts and terminal echoes still contain the raw commands — this ADR makes no claim over them (upstream surface). "Redacted" refers to `verdicts/*.jsonl` exclusively; the docs say so to avoid a false sense of coverage.
 - **Fingerprint collisions** (8 hex, ~4 billion space) are negligible at audit scale; two distinct secrets sharing a fingerprint would merely merge two clusters.
 - Existing plaintext records are not rewritten — historical files are the user's to handle (rotation of any already-logged credential is the real remediation; the gate never edits its own audit trail).
+
+## Amendment (2026-12-03): iterative walker, expanded rules, history transcript scrubbing, and file permissions
+
+Production audit analysis found an unredacted `X-Api-Key` header in one bash command replicated across 8 consecutive records via the 10-call transcript history window, and deep-nesting testing showed that the run-1 `JSON.parse(redactString(JSON.stringify(record)))` fallback bypassed double-quoted env assignments because `JSON.stringify` escaped `"` to `\"`.
+
+1. **Iterative walker**: `redactSecrets` now uses an explicit stack with cycle tracking instead of recursion, handling 35k+ nesting depths directly without the `JSON.stringify` fallback.
+2. **Expanded coverage**: Added context rules for `X-Api-Key`/`PRIVATE-TOKEN`/`Authorization: Basic|Token`/`Cookie` headers, JSON secret fields, non-HTTP database/service URIs (`postgres://`, `redis://`, `mongodb+srv://`, `amqp://`, `ssh://`), `curl --user`, single-quoted and bare `PASSWORD`/`PASSWD` assignments, plus token shapes for PEM private keys, `glpat-`, `npm_`, `pypi-`, `sk_live_`/`sk_test_`, and `hf_`.
+3. **Historical transcript scrubbing**: Past tool-call lines collected in `collectTranscriptParts` are redacted before being sent to classifier providers, stopping 10x secret fan-out across later turns while keeping the **current** action under review raw as an adjudication signal.
+4. **Permissions at rest**: `AuditLog.append` creates `<agentDir>/verdicts/` with mode `0o700` and appends `.jsonl` files with mode `0o600`.
+
