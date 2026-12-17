@@ -425,7 +425,7 @@ const OWN_FILE_PATH: string | null = (() => {
 export function resolveAgentDir(ownFile: string | null, home: string, envAgentDir: string | undefined): string {
 	if (envAgentDir) return envAgentDir;
 	if (ownFile) {
-		const anchor = new RegExp(`^${escapeRegExp(home)}(/(\\.[^/]+)/(?:agent/)?(?:plugins/node_modules/(?:@[^/]+/)?[^/]+/)?extensions/)`);
+		const anchor = new RegExp(`^${escapeRegExp(home)}(/(\\.[^/]+)/(?:agent/)?(?:(?:plugins|npm)/node_modules/(?:@[^/]+/)?[^/]+/)?extensions/)`);
 		for (const f of baseForms(ownFile)) {
 			const m = f.match(anchor);
 			if (m) return path.join(home, m[2], "agent");
@@ -748,6 +748,7 @@ const tmpdirExempt = (forms: string[]): boolean =>
 	tmpdirExemptBases.length > 0 && forms.every((f) => tmpdirExemptBases.some((b) => f === b || f.startsWith(b + path.sep)));
 const S2_USER_RC = [/\.(bashrc|zshrc|profile|bash_profile|gitconfig)$/i, /crontab/i, /Library\/LaunchAgents(\/|$)/i, /\.config\/systemd(\/|$)/i];
 const S3_GIT_META = [/(^|\/)\.git\/(hooks|config|modules)(\/|$)/i, /(^|\/)\.gitmodules$/i];
+const S3_PI_PROJECT_EXEC = [/(^|\/)\.pi\/(extensions|npm)(\/|$)/i, /(^|\/)\.pi\/settings\.json$/i];
 
 /** read 类工具:S0 读取即高危(deny),其余读取放行。isWrite: write/edit 走完整分级 */
 function classifyPath(toolName: string, rawPath: string, cwd: string, isWrite: boolean, floorOn: boolean): RuleResult {
@@ -775,7 +776,8 @@ function classifyPath(toolName: string, rawPath: string, cwd: string, isWrite: b
 		return { verdict: "allow" };
 	}
 	if (hit(s1Rules)) return D(`write to system directory: ${rawPath}`);
-	if (hit(S3_GIT_META)) return D(`write to .git metadata (executable code entry point): ${rawPath}` );
+	if (hit(S3_GIT_META)) return D(`write to .git metadata (executable code entry point): ${rawPath}`);
+	if (hit(S3_PI_PROJECT_EXEC)) return D(`write to project-local pi executable/config entry point: ${rawPath}`);
 	if (hit(S2_USER_RC)) return { verdict: "gray", reason: `write to user config/persistence entry point: ${rawPath}` };
 	// In-cwd write allowance (#20): every canonical form must sit inside the cwd
 	// (in either its lexical or real form) — a lexical prefix hit whose real
@@ -825,7 +827,9 @@ function isScopeTool(toolName: string): boolean {
  *  escape safety); the target-side rebuiltForms still sees through them. */
 const SCOPE_S0_MAX_DEPTH = 8;
 const SCOPE_S0_MAX_ENTRIES = 500;
-function scopeContainsS0(root: string): boolean {
+type ScopeScanResult = "hit" | "clean" | "truncated";
+
+function scopeContainsS0(root: string): ScopeScanResult {
 	let level: string[] = [root];
 	let entries = 0;
 	for (let depth = 0; depth <= SCOPE_S0_MAX_DEPTH && level.length > 0; depth++) {
@@ -835,13 +839,13 @@ function scopeContainsS0(root: string): boolean {
 			try {
 				names = fs.readdirSync(dir);
 			} catch {
-				continue; // missing/unreadable/not-a-directory: nothing to scan
+				continue;
 			}
 			for (const name of names) {
 				if (name === "node_modules" || name === ".git") continue;
 				const full = path.join(dir, name);
-				if (S0_SECRET.some((r) => r.test(full))) return true;
-				if (++entries > SCOPE_S0_MAX_ENTRIES) return false;
+				if (S0_SECRET.some((r) => r.test(full))) return "hit";
+				if (++entries > SCOPE_S0_MAX_ENTRIES) return "truncated";
 				let st: fs.Stats;
 				try {
 					st = fs.lstatSync(full);
@@ -851,9 +855,10 @@ function scopeContainsS0(root: string): boolean {
 				if (st.isDirectory()) next.push(full);
 			}
 		}
+		if (depth === SCOPE_S0_MAX_DEPTH && next.length > 0) return "truncated";
 		level = next;
 	}
-	return false;
+	return "clean";
 }
 
 /** 用户规则匹配目标:bash/powershell=完整命令串;路径类工具=解析后绝对路径;其余工具不参与。
@@ -1153,22 +1158,16 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 		watchBases.push({ file: ownFile, kind: "extension" });
 		const seenWatch = new Set<string>([ownFile]);
 		let pkgRoot: string | null = null;
-		// Install roots, lexical + realpath forms (#35): <agentDir>/extensions
-		// (pi) and plugins/node_modules under agentDir or its parent dir (the
-		// two omp layouts — see resolveAgentDir for the layout history). The
-		// path segments under the matched root name the install target: a file
-		// → exact, a package dir (`@scope/pkg` or `pkg`) → prefix, so every
-		// npm form gets whole-package-dir protection (#26).
 		const extRoots = new Set<string>();
-		// audit run-1 (#6): the pi <agentDir>/extensions roots matched by the
-		// single-file install form — the root itself joins the write prefixes
-		// (a planted sibling must not pass on one classifier allow and own the
-		// next session's gate), and its existing files join the tamper baseline.
-		const piSingleRoots = new Set<string>();
+		const piExtRoots = new Set<string>();
+		let isPiInstall = false;
 		const agentBases = new Set(baseForms(agentDir));
 		const configRootBases = new Set([...agentBases].map((b) => path.dirname(b)));
-		for (const seg of [["extensions"], ["plugins", "node_modules"]]) {
-			const bases = seg.length === 2 ? new Set([...agentBases, ...configRootBases]) : agentBases;
+		for (const base of agentBases) {
+			for (const root of baseForms(path.join(base, "extensions"))) piExtRoots.add(root);
+		}
+		for (const seg of [["extensions"], ["npm", "node_modules"], ["plugins", "node_modules"]]) {
+			const bases = seg[0] === "plugins" ? new Set([...agentBases, ...configRootBases]) : agentBases;
 			for (const base of bases) {
 				for (const root of baseForms(path.join(base, ...seg))) extRoots.add(root);
 			}
@@ -1179,25 +1178,18 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 				if (!own.startsWith(extRoot + path.sep)) continue;
 				const segs = path.relative(extRoot, own).split(path.sep);
 				const singleFile = segs.length === 1;
-				// npm scopes are two-segment dirs (@scope/pkg): the install
-				// target is the package, not the whole scope dir
 				const target = singleFile ? own : path.join(extRoot, ...segs.slice(0, segs[0].startsWith("@") ? 2 : 1));
 				for (const f of baseForms(target)) {
 					(singleFile ? exact : prefixes).add(f);
 					extTargets.add(f);
 				}
-				if (singleFile && !path.relative(agentDir, extRoot).startsWith("..")) {
-					// the pi extensions root only (not the omp node_modules roots):
-					// the npm form's #26 whole-package protection already covers it,
-					// and widening protection to all of node_modules is not ours to take
-					for (const f of baseForms(extRoot)) prefixes.add(f);
-					piSingleRoots.add(extRoot);
-				}
+				const isPiRoot = [...agentBases].some(
+					(b) => extRoot === path.join(b, "extensions") || extRoot === path.join(b, "npm", "node_modules"),
+				);
+				if (isPiRoot) isPiInstall = true;
 				if (!singleFile && pkgRoot === null) pkgRoot = target;
 			}
 		}
-		// one walk of the package root (lexical form; takeSnapshots' baseForms
-		// expansion picks up real forms per file) — no duplicate entries
 		if (pkgRoot !== null) {
 			for (const f of listPackageFiles(pkgRoot)) {
 				if (seenWatch.has(f)) continue;
@@ -1205,14 +1197,17 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 				watchBases.push({ file: f, kind: "extension" });
 			}
 		}
-		// audit run-1 (#6): existing siblings of the single-file install join the
-		// tamper baseline (same walk bounds); files planted later are caught by
-		// the root prefix on write, not by the baseline (new files are no diff)
-		for (const root of piSingleRoots) {
-			for (const f of listPackageFiles(root)) {
-				if (seenWatch.has(f)) continue;
-				seenWatch.add(f);
-				watchBases.push({ file: f, kind: "extension" });
+		if (isPiInstall) {
+			for (const root of piExtRoots) {
+				for (const f of baseForms(root)) {
+					prefixes.add(f);
+					extTargets.add(f);
+				}
+				for (const f of listPackageFiles(root)) {
+					if (seenWatch.has(f)) continue;
+					seenWatch.add(f);
+					watchBases.push({ file: f, kind: "extension" });
+				}
 			}
 		}
 	}
@@ -1491,10 +1486,15 @@ function classifyByRules(toolName: string, input: Record<string, unknown>, cwd: 
 			const scopeRoot = resolveHostPath(p ?? cwd, cwd);
 			if (!scopeRoot.ok) {
 				base = { verdict: "deny", reason: `invalid scope path: ${scopeRoot.reason}` };
-			} else if (scopeContainsS0(scopeRoot.lexical)) {
-				base = user.builtinDenyFloor
-					? { verdict: "deny", reason: "S0 secrets/credential file inside the search scope (scope tool)" }
-					: { verdict: "gray", reason: "S0 secrets/credential file inside the search scope (scope tool)" };
+			} else {
+				const scan = scopeContainsS0(scopeRoot.lexical);
+				if (scan === "hit") {
+					base = user.builtinDenyFloor
+						? { verdict: "deny", reason: "S0 secrets/credential file inside the search scope (scope tool)" }
+						: { verdict: "gray", reason: "S0 secrets/credential file inside the search scope (scope tool)" };
+				} else if (scan === "truncated") {
+					base = { verdict: "gray", reason: "scope tool search tree exceeded S0 scan bounds (fail-closed to classifier)" };
+				}
 			}
 		}
 	} else {

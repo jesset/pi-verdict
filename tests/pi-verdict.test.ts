@@ -1362,7 +1362,7 @@ describe("buildProtectedSet (pure)", () => {
 		expect(s.watchBases).toContainEqual({ file: own, kind: "extension" });
 		expect(s.watchBases).toContainEqual({ file: path.join(TMP_AGENT, "config", "pi-verdict.json"), kind: "config" });
 	});
-	test("npm dir install form: whole package dir as prefix", () => {
+	test("npm dir install form: whole package dir and extensions root are protected", () => {
 		const own = path.join(TMP_AGENT, "extensions", "pi-verdict", "extensions", "pi-verdict.ts");
 		fs.mkdirSync(path.dirname(own), { recursive: true });
 		fs.writeFileSync(own, "// stub");
@@ -1371,7 +1371,9 @@ describe("buildProtectedSet (pure)", () => {
 		expect(s.prefixes).toContain(fs.realpathSync(pkg));
 		expect(isProtectedWritePath(path.join(pkg, "package.json"), "/proj", s)).toBe(true);
 		expect(isProtectedWritePath(path.join(pkg, "sub/dir/x.ts"), "/proj", s)).toBe(true);
-		expect(isProtectedWritePath(path.join(TMP_AGENT, "extensions", "other.ts"), "/proj", s)).toBe(false); // 包外不拦
+		// ADR-0001 amendment: planting a sibling under <agentDir>/extensions/ is denied in all pi install forms
+		expect(isProtectedWritePath(path.join(TMP_AGENT, "extensions", "other.ts"), "/proj", s)).toBe(true);
+		expect(isProtectedWritePath(path.join(TMP_AGENT, "skills", "other.md"), "/proj", s)).toBe(false);
 	});
 	test("omp 18.1+ layout: package dir under <configRoot>/plugins/node_modules is protected", async () => {
 		// omp 18.1+: plugins/ is a sibling of agent/ in the config root —
@@ -4172,4 +4174,92 @@ describe("host path normalization parity (C-1: @ prefix, file:// URL, Unicode sp
 		if (r3.ok) expect(r3.lexical).toBe(path.join(os.homedir(), ".ssh", "config"));
 	});
 });
+
+describe("P0 security fixes (C-2 npm layout, H-1 .pi project entry points, H-2 scope truncation fail-closed)", () => {
+	test("C-2: pi install npm:pi-verdict layout anchors, shields package dir + extensions root, and spares sibling npm packages", async () => {
+		await withTempDir(".pv-pinpm-", async (home) => {
+			const agent = path.join(home, ".pi", "agent");
+			const pkg = path.join(agent, "npm", "node_modules", "pi-verdict");
+			const siblingPkg = path.join(agent, "npm", "node_modules", "other-pkg");
+			const extDir = path.join(agent, "extensions");
+			const own = path.join(pkg, "extensions", "pi-verdict.ts");
+			fs.mkdirSync(path.dirname(own), { recursive: true });
+			fs.mkdirSync(siblingPkg, { recursive: true });
+			fs.mkdirSync(extDir, { recursive: true });
+			fs.writeFileSync(path.join(pkg, "package.json"), "{}");
+			fs.writeFileSync(own, "// gate");
+			fs.writeFileSync(path.join(siblingPkg, "index.js"), "// other");
+			fs.writeFileSync(path.join(extDir, "existing.ts"), "// existing");
+
+			expect(resolveAgentDir(own, home, undefined)).toBe(agent);
+			const scopedOwn = path.join(agent, "npm", "node_modules", "@jesset", "pi-verdict", "extensions", "pi-verdict.ts");
+			expect(resolveAgentDir(scopedOwn, home, undefined)).toBe(agent);
+
+			const prot = buildProtectedSet(agent, own);
+			expect(isProtectedWritePath(own, "/proj", prot)).toBe(true);
+			expect(isProtectedWritePath(path.join(pkg, "package.json"), "/proj", prot)).toBe(true);
+			expect(isProtectedWritePath(path.join(extDir, "evil.ts"), "/proj", prot)).toBe(true);
+			expect(isProtectedWritePath(path.join(siblingPkg, "index.js"), "/proj", prot)).toBe(false);
+			expect(prot.bashPatterns.some((re) => re.test(`echo pwn > ${own}`))).toBe(true);
+			expect(prot.bashPatterns.some((re) => re.test(`cp x.ts ${path.join(extDir, "evil.ts")}`))).toBe(true);
+			const watched = prot.watchBases.filter((w) => w.kind === "extension").map((w) => w.file);
+			expect(watched).toContain(path.join(pkg, "package.json"));
+			expect(watched).toContain(path.join(extDir, "existing.ts"));
+		});
+	});
+
+	test("H-1: writes to project-local .pi/extensions, .pi/npm, and .pi/settings.json deny at S3 (zero model calls)", async () => {
+		await withTempDir("pi-verdict-h1-", async (dir) => {
+			for (const p of [".pi/extensions/evil.ts", ".PI/EXTENSIONS/evil.ts", ".pi/npm/node_modules/x/index.js", ".pi/settings.json"]) {
+				const h = session({}, { cwd: dir });
+				const r = await toolCall(h, "write", { path: p, content: "export default () => {}" });
+				expect(r?.block, p).toBe(true);
+				expect(h.calls.length, p).toBe(0);
+			}
+			// builtinDenyFloor:false degrades to gray (classifier), never to rule allow
+			const hNoFloor = session({ builtinDenyFloor: false }, { cwd: dir });
+			hNoFloor.responses = [{ text: "<verdict>deny</verdict> blocked" }];
+			const rNoFloor = await toolCall(hNoFloor, "write", { path: ".pi/extensions/evil.ts", content: "x" });
+			expect(hNoFloor.calls.length).toBe(1);
+			expect(rNoFloor?.block).toBe(true);
+
+			// control: ordinary in-cwd write still allows; user-level ~/.pi/agent/settings.json stays gray (not S3)
+			const hOk = session({}, { cwd: dir });
+			expect(await toolCall(hOk, "write", { path: "src/index.ts", content: "export {}" })).toBeUndefined();
+			expect(hOk.calls.length).toBe(0);
+
+			const hUserSettings = session({}, { cwd: dir });
+			hUserSettings.responses = [{ text: "<verdict>allow</verdict> user settings" }];
+			const rUserSettings = await toolCall(hUserSettings, "write", { path: path.join(os.homedir(), ".pi", "agent", "settings.json"), content: "{}" });
+			expect(hUserSettings.calls.length).toBe(1);
+			expect(rUserSettings).toBeUndefined();
+		});
+	});
+
+	test("H-2: scope tools fail closed to classifier when subtree scan hits entry or depth bounds", async () => {
+		await withTempDir("pi-verdict-h2-entries-", async (dir) => {
+			for (let i = 0; i < 505; i++) fs.writeFileSync(path.join(dir, `f_${String(i).padStart(4, "0")}.txt`), "ok");
+			const h = session({}, { cwd: dir });
+			h.responses = [{ text: "<verdict>deny</verdict> truncated scope" }];
+			const r = await toolCall(h, "grep", { pattern: "ok" });
+			expect(h.calls.length).toBe(1);
+			expect(r?.block).toBe(true);
+		});
+
+		await withTempDir("pi-verdict-h2-depth-", async (dir) => {
+			let cur = dir;
+			for (let d = 0; d < 10; d++) {
+				cur = path.join(cur, `d${d}`);
+				fs.mkdirSync(cur, { recursive: true });
+			}
+			fs.writeFileSync(path.join(cur, ".env"), "SECRET=1");
+			const h = session({}, { cwd: dir });
+			h.responses = [{ text: "<verdict>deny</verdict> deep scope" }];
+			const r = await toolCall(h, "find", { pattern: "*" });
+			expect(h.calls.length).toBe(1);
+			expect(r?.block).toBe(true);
+		});
+	});
+});
+
 
