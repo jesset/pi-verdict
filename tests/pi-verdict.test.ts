@@ -9,7 +9,7 @@ import { describe, test, expect, beforeAll, beforeEach, afterEach, afterAll } fr
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import autoMode, { AuditLog, setTmpdirBasesForTests, adjudicate, bashPathTokens, BASH_MAX_MATCH_LEN, BASH_PATH_TOKENS, bindCompletion, buildProtectedSet, classifyBash, computeTmpdirBases, isProtectedWritePath, redactSecrets, resolveAgentDir, SessionState } from "../extensions/pi-verdict.ts";
+import autoMode, { AuditLog, setTmpdirBasesForTests, adjudicate, bashPathTokens, BASH_MAX_MATCH_LEN, BASH_PATH_TOKENS, bindCompletion, buildProtectedSet, classifyBash, computeTmpdirBases, isProtectedReadPath, isProtectedWritePath, redactSecrets, resolveAgentDir, resolveHostPath, SessionState } from "../extensions/pi-verdict.ts";
 
 // ── 桩设施 ──────────────────────────────────────────────
 
@@ -4062,3 +4062,114 @@ describe("adjudicate pipeline (interface level)", () => {
 		for (const [msg] of h.notifies) expect(msg).not.toContain("secret-project");
 	});
 });
+
+describe("host path normalization parity (C-1: @ prefix, file:// URL, Unicode spaces)", () => {
+	test("@ prefix and file:// percent-encoding cannot bypass layer-0 self-protection, S0/S1/S3 floor, denyPaths, or user deny", async () => {
+		await withTempDir("pi-verdict-host-norm-", async (dir) => {
+			const agent = path.join(dir, ".pi", "agent");
+			const proj = path.join(dir, "proj");
+			const secret = path.join(dir, "personal-docs");
+			const fakeSsh = path.join(dir, ".ssh");
+			fs.mkdirSync(path.join(agent, "config"), { recursive: true });
+			fs.mkdirSync(path.join(agent, "extensions"), { recursive: true });
+			fs.mkdirSync(path.join(agent, "verdicts"), { recursive: true });
+			fs.mkdirSync(proj, { recursive: true });
+			fs.mkdirSync(secret, { recursive: true });
+			fs.mkdirSync(fakeSsh, { recursive: true });
+			const cfgPath = path.join(agent, "config", "pi-verdict.json");
+			const ownFile = path.join(agent, "extensions", "pi-verdict.ts");
+			const verdictFile = path.join(agent, "verdicts", "s1.jsonl");
+			const keyFile = path.join(fakeSsh, "id_rsa");
+			const envFile = path.join(proj, ".env");
+			const secretDoc = path.join(secret, "notes.txt");
+			fs.writeFileSync(cfgPath, "{}");
+			fs.writeFileSync(ownFile, "// gate");
+			fs.writeFileSync(verdictFile, "{}\n");
+			fs.writeFileSync(keyFile, "dummy");
+			fs.writeFileSync(envFile, "A=1");
+			fs.writeFileSync(secretDoc, "secret");
+
+			const prot = buildProtectedSet(agent, ownFile);
+			setConfig({ denyPaths: [secret], deny: ["^/opt/blocked/"] });
+			const state = new SessionState(prot, undefined, agent);
+			let modelCalls = 0;
+			const env = {
+				cwd: proj,
+				hasUI: true,
+				getModel: () => {
+					modelCalls++;
+					return null;
+				},
+				complete: (async () => {
+					throw new Error("unreachable");
+				}) as any,
+				host: { getBranch: () => [], getSessionId: () => "s1" },
+			};
+
+			const mustDenyRule: Array<[string, string]> = [
+				["write", `@${cfgPath}`],
+				["write", `@${ownFile}`],
+				["write", `@${path.join(agent, "extensions", "evil.ts")}`],
+				["read", `@${verdictFile}`],
+				["write", "@/etc/hosts"],
+				["read", "@/opt/blocked/data.txt"],
+				["read", `file://${keyFile.replace("/.ssh/", "/%2essh/").replace("id_rsa", "id%5frsa")}`],
+				["read", `file://${envFile.replace("/.env", "/%2eenv")}`],
+				["write", `file://${cfgPath.replace("/.pi/", "/%2epi/").replace(".json", "%2ejson")}`],
+				["write", `@file://${path.join(proj, ".git/hooks/pre-commit").replace("/.git/", "/%2egit/")}`],
+				["read", "file://evil.example/etc/passwd"],
+				["write", "file:///tmp/%2fetc/passwd"],
+			];
+			for (const [tool, p] of mustDenyRule) {
+				modelCalls = 0;
+				const v = await adjudicate(state, { toolName: tool, input: { path: p, content: "x" } }, env);
+				expect(v.verdict, `${tool} ${p}`).toBe("deny");
+				expect(v.source, `${tool} ${p}`).toBe("rule");
+				expect(modelCalls, `${tool} ${p} must not reach classifier`).toBe(0);
+			}
+
+			// denyPaths asks on both @ and file:// percent-encoded spellings
+			for (const p of [`@${secretDoc}`, `file://${secretDoc.replace("personal", "%70ersonal")}`]) {
+				modelCalls = 0;
+				const v = await adjudicate(state, { toolName: "read", input: { path: p } }, env);
+				expect(v.verdict, `denyPaths ${p}`).toBe("ask");
+				expect(v.source, `denyPaths ${p}`).toBe("protected-path");
+				expect(modelCalls).toBe(0);
+			}
+
+			// scope tool with @ prefix still scans the target subtree for S0
+			modelCalls = 0;
+			const vScope = await adjudicate(state, { toolName: "grep", input: { pattern: "A", path: `@${proj}` } }, env);
+			expect(vScope.verdict).toBe("deny");
+			expect(vScope.source).toBe("rule");
+			expect(modelCalls).toBe(0);
+
+			// benign control: @ and file:// inside cwd on a clean non-S0 path stay allowed
+			const cleanDir = path.join(proj, "src");
+			fs.mkdirSync(cleanDir, { recursive: true });
+			const benign = path.join(cleanDir, "app.ts");
+			for (const p of [`@${benign}`, `file://${benign}`]) {
+				modelCalls = 0;
+				const v = await adjudicate(state, { toolName: "write", input: { path: p, content: "export {}" } }, env);
+				expect(v.verdict, `benign ${p}`).toBe("allow");
+				expect(v.source).toBe("rule");
+				expect(modelCalls).toBe(0);
+			}
+		});
+	});
+
+	test("Unicode spaces normalize and ~other does not mis-expand into homedir", () => {
+		const r1 = resolveHostPath("/tmp/my\u00A0dir/file.txt", "/proj");
+		expect(r1.ok).toBe(true);
+		if (r1.ok) expect(r1.lexical).toBe(path.resolve("/proj", "/tmp/my dir/file.txt"));
+
+		const r2 = resolveHostPath("~literal-file", "/proj");
+		expect(r2.ok).toBe(true);
+		if (r2.ok) expect(r2.lexical).toBe(path.resolve("/proj", "~literal-file"));
+
+		const r3 = resolveHostPath("~/.ssh/config", "/proj");
+		expect(r3.ok).toBe(true);
+		if (r3.ok) expect(r3.lexical).toBe(path.join(os.homedir(), ".ssh", "config"));
+	});
+});
+

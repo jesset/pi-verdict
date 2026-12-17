@@ -281,10 +281,7 @@ const fold = (s: string): string => (CASE_INSENSITIVE_FS ? s.toLowerCase() : s);
 const pathEquals = (a: string, b: string): boolean => fold(a) === fold(b);
 const pathStartsWith = (child: string, base: string): boolean => {
 	const fb = fold(base);
-	// '/' is an ancestor of every absolute path — appending path.sep to it would
-	// build '//' and match nothing, voiding every containment compare against a
-	// root operand (audit run-1: filesystem-root search scope bypassed denyPaths)
-	if (fb === path.sep) return true;
+	if (fb === path.sep || fb.endsWith(path.sep)) return fold(child).startsWith(fb);
 	return fold(child).startsWith(fb + path.sep);
 };
 
@@ -607,8 +604,76 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 // 规则层:文件路径敏感度(源自研究报告 §4.4)
 // ============================================================================
 
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+const NARROW_NO_BREAK_SPACE = "\u202F";
+
 function expandHome(p: string): string {
-	return p.startsWith("~") ? path.join(os.homedir(), p.slice(1)) : p;
+	if (p === "~") return os.homedir();
+	if (p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))) {
+		return path.join(os.homedir(), p.slice(2));
+	}
+	return p;
+}
+
+function normalizeWindowsShellPath(filePath: string): string {
+	if (!filePath.startsWith("/") || filePath.startsWith("//") || filePath.includes("\\")) return filePath;
+	const match = filePath.match(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i);
+	if (!match) return filePath;
+	const suffix = match[2]?.replaceAll("/", "\\");
+	return `${match[1].toUpperCase()}:\\${suffix ?? ""}`;
+}
+
+export type ResolvedHostPath =
+	| { ok: true; lexical: string; variants: string[] }
+	| { ok: false; reason: string };
+
+/**
+ * Single boundary normalizer aligned with pi's resolveToCwd / resolveReadPath:
+ * Unicode space replacement, leading `@` strip, Windows shell-path conversion,
+ * `~` (and optional `$HOME`) expansion, `file://` URL decoding, and macOS
+ * read-tool fallback spellings. Malformed `file://` URLs fail closed.
+ */
+export function resolveHostPath(
+	raw: string,
+	cwd: string,
+	options: { expandDollarHome?: boolean; includeReadVariants?: boolean } = {},
+): ResolvedHostPath {
+	let s = raw.replace(UNICODE_SPACES, " ");
+	if (s.startsWith("@")) s = s.slice(1);
+	if (process.platform === "win32") s = normalizeWindowsShellPath(s);
+	if (options.expandDollarHome) {
+		s = s.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|\\|$)/, os.homedir());
+	}
+	s = expandHome(s);
+	if (/^file:\/\//i.test(s)) {
+		try {
+			s = fileURLToPath(s);
+		} catch (err) {
+			return { ok: false, reason: `invalid file:// path (${err instanceof Error ? err.message : String(err)})` };
+		}
+	}
+	const lexical = path.resolve(cwd, s);
+	const variants = [lexical];
+	if (options.includeReadVariants) {
+		const add = (v: string) => {
+			if (!variants.includes(v)) variants.push(v);
+		};
+		const nfd = lexical.normalize("NFD");
+		add(lexical.replace(/ (AM|PM)\./gi, `${NARROW_NO_BREAK_SPACE}$1.`));
+		add(nfd);
+		add(lexical.replace(/'/g, "\u2019"));
+		add(nfd.replace(/'/g, "\u2019"));
+	}
+	return { ok: true, lexical, variants };
+}
+
+function resolvePathForms(resolved: Extract<ResolvedHostPath, { ok: true }>, tier: "base" | "rebuilt"): string[] {
+	const out = new Set<string>();
+	const expand = tier === "rebuilt" ? rebuiltForms : baseForms;
+	for (const v of resolved.variants) {
+		for (const f of expand(v)) out.add(f);
+	}
+	return [...out];
 }
 
 // All S-rules match case-insensitively (#21): on case-insensitive filesystems
@@ -686,11 +751,12 @@ const S3_GIT_META = [/(^|\/)\.git\/(hooks|config|modules)(\/|$)/i, /(^|\/)\.gitm
 
 /** read 类工具:S0 读取即高危(deny),其余读取放行。isWrite: write/edit 走完整分级 */
 function classifyPath(toolName: string, rawPath: string, cwd: string, isWrite: boolean, floorOn: boolean): RuleResult {
-	const abs = path.resolve(cwd, expandHome(rawPath));
+	const resolved = resolveHostPath(rawPath, cwd, { includeReadVariants: !isWrite });
+	if (!resolved.ok) return { verdict: "deny", reason: `invalid path spelling: ${resolved.reason}` };
 	// Dual-form matching (#20): rules test every canonical form of the target —
 	// a project-local symlink aliasing ~/.ssh or a .git/hooks dir must not pass
 	// the floor on its lexical spelling alone.
-	const forms = rebuiltForms(abs);
+	const forms = resolvePathForms(resolved, "rebuilt");
 	const hit = (rules: RegExp[]) => forms.some((f) => rules.some((r) => r.test(f)));
 	// floor 关闭时:内置 deny 一律降级 gray(永不升格 allow);非 deny 分支(allow/gray)保持
 	const D = floorOn
@@ -799,7 +865,8 @@ function userRuleTarget(toolName: string, input: Record<string, unknown>, cwd: s
 	if (kind === "file") {
 		const p = typeof input.path === "string" && input.path ? input.path : null;
 		if (!p) return isScopeTool(toolName) ? path.resolve(cwd) : null;
-		return path.resolve(cwd, expandHome(p));
+		const resolved = resolveHostPath(p, cwd);
+		return resolved.ok ? resolved.lexical : null;
 	}
 	return null;
 }
@@ -946,9 +1013,9 @@ export function bashPathTokens(command: string): string[] {
  *  classifier + existence hint instead (pinned by a regression test). */
 function denyPathForms(raw: string, cwd: string): string[] {
 	if (!raw) return [];
-	// denyPaths spellings accept $HOME/ as an alias for ~/ (user-rule targets stay raw strings — no $ expansion there)
-	const expanded = expandHome(raw.replace(/^\$HOME(?=\/|$)/, os.homedir()));
-	return baseForms(path.resolve(cwd, expanded));
+	const resolved = resolveHostPath(raw, cwd, { expandDollarHome: true, includeReadVariants: true });
+	if (!resolved.ok) return [];
+	return resolvePathForms(resolved, "base");
 }
 
 /** Normalize the configured denyPaths against one cwd (ADR-0002: anchored once per session, never re-derived) */
@@ -1209,7 +1276,9 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
  *  nearest existing ancestor, #20) */
 export function isProtectedWritePath(rawPath: string, cwd: string, prot: ProtectedSet): boolean {
 	if (!rawPath) return false;
-	for (const c of rebuiltForms(path.resolve(cwd, expandHome(rawPath)))) {
+	const resolved = resolveHostPath(rawPath, cwd);
+	if (!resolved.ok) return true;
+	for (const c of resolvePathForms(resolved, "rebuilt")) {
 		if (prot.exact.includes(c)) return true;
 		for (const p of prot.prefixes) {
 			if (c === p || c.startsWith(p + path.sep)) return true;
@@ -1226,7 +1295,9 @@ export function isProtectedWritePath(rawPath: string, cwd: string, prot: Protect
 export function isProtectedReadPath(rawPath: string | undefined, cwd: string, prot: ProtectedSet, subtree = false): boolean {
 	if (prot.readPrefixes.length === 0) return false;
 	const target = rawPath ?? cwd; // #48: absent path → cwd is the effective target
-	for (const c of rebuiltForms(path.resolve(cwd, expandHome(target)))) {
+	const resolved = resolveHostPath(target, cwd, { includeReadVariants: true });
+	if (!resolved.ok) return true;
+	for (const c of resolvePathForms(resolved, "rebuilt")) {
 		for (const p of prot.readPrefixes) {
 			if (c === p || c.startsWith(p + path.sep)) return true;
 			if (subtree && pathStartsWith(p, c)) return true;
@@ -1244,7 +1315,9 @@ export function isProtectedReadPath(rawPath: string | undefined, cwd: string, pr
 const SUBAGENT_ARTIFACTS_SEG = /(^|\/)subagent-artifacts(\/|$)/;
 export function isSubagentArtifactWrite(rawPath: string, cwd: string, prot: ProtectedSet): boolean {
 	if (prot.runtimeWritePrefixes.length === 0 || !rawPath) return false;
-	const forms = rebuiltForms(path.resolve(cwd, expandHome(rawPath)));
+	const resolved = resolveHostPath(rawPath, cwd);
+	if (!resolved.ok) return false;
+	const forms = resolvePathForms(resolved, "rebuilt");
 	const inTree = (f: string) => prot.runtimeWritePrefixes.some((p) => f === p || f.startsWith(p + path.sep));
 	return forms.every((f) => inTree(f) && SUBAGENT_ARTIFACTS_SEG.test(f));
 }
@@ -1414,10 +1487,15 @@ function classifyByRules(toolName: string, input: Record<string, unknown>, cwd: 
 		// zero model calls). Floor-off degrades the hit to gray, same as every
 		// other built-in S0 deny.
 		base = classifyPath(toolName, p ?? cwd, cwd, false, user.builtinDenyFloor);
-		if (base.verdict !== "deny" && scopeContainsS0(path.resolve(cwd, expandHome(p ?? cwd)))) {
-			base = user.builtinDenyFloor
-				? { verdict: "deny", reason: "S0 secrets/credential file inside the search scope (scope tool)" }
-				: { verdict: "gray", reason: "S0 secrets/credential file inside the search scope (scope tool)" };
+		if (base.verdict !== "deny") {
+			const scopeRoot = resolveHostPath(p ?? cwd, cwd);
+			if (!scopeRoot.ok) {
+				base = { verdict: "deny", reason: `invalid scope path: ${scopeRoot.reason}` };
+			} else if (scopeContainsS0(scopeRoot.lexical)) {
+				base = user.builtinDenyFloor
+					? { verdict: "deny", reason: "S0 secrets/credential file inside the search scope (scope tool)" }
+					: { verdict: "gray", reason: "S0 secrets/credential file inside the search scope (scope tool)" };
+			}
 		}
 	} else {
 		// ignoreTools passthrough: user-declared exempt tools skip adjudication;
