@@ -118,10 +118,10 @@ const BASH_DANGER_RULES: Array<{ id: string; pattern: RegExp; reason: string }> 
 	{ id: "rm-recursive", pattern: /\brm\b[^;|&]*(\s-(?:[a-zA-Z]*r[a-zA-Z]*f?|[a-zA-Z]*f[a-zA-Z]*r)\b|--recursive)/i, reason: "recursive delete (rm -r)" },
 	{ id: "rm-root", pattern: /\brm\s+(-[a-zA-Z]*\s+)*(--recursive\s+)?(\/|\/etc|\/usr|\/var|~|\$HOME)(?:\s|$)/i, reason: "delete root/system/home directory" },
 	{ id: "sudo", pattern: /\bsudo\b/i, reason: "privilege escalation (sudo)" },
-	{ id: "chmod-777", pattern: /\bchmod\b[^;|&]*\b(0?777|[2467][0-7][0-7][1357]|a\+rwx|ugo\+rwx|ugo=rwx|[ug]\+s|[ug]o\+s)\b/i, reason: "permission weakening (chmod 777/setuid)" },
+	{ id: "chmod-777", pattern: /\bchmod\b[^;|&]*\b(0?777|0?[2467][0-7]{3}|a\+rwx|ugo\+rwx|ugo=rwx|[ug]\+s|[ug]o\+s)\b/i, reason: "permission weakening (chmod 777/setuid)" },
 	{ id: "raw-device", pattern: new RegExp(String.raw`(?:\b(?:cp|mv|tee|dd)\b[^;|&]{0,256}\s|>\s*|of=)\/dev\/(?:${RAW_DEVICE})\b|\bmkfs\.`, "i"), reason: "raw device write/format" },
-	{ id: "git-push-force", pattern: new RegExp(String.raw`\bgit\s+${GIT_GLOBAL_OPTS}push\b[^;|&]*(-f\b|--force\b)`, "i"), reason: "git push --force" },
-	{ id: "git-reset-hard", pattern: new RegExp(String.raw`\bgit\s+${GIT_GLOBAL_OPTS}reset\s+--hard\b`, "i"), reason: "git reset --hard" },
+	{ id: "git-push-force", pattern: new RegExp(String.raw`\bgit\s+${GIT_GLOBAL_OPTS}push\b[^;|&]*(?:-f\b|--force\b|\s\+\S+)`, "i"), reason: "git push --force" },
+	{ id: "git-reset-hard", pattern: new RegExp(String.raw`\bgit\s+${GIT_GLOBAL_OPTS}reset\b[^;|&]*--hard\b`, "i"), reason: "git reset --hard" },
 	{ id: "git-clean-force", pattern: new RegExp(String.raw`\bgit\s+${GIT_GLOBAL_OPTS}clean\b[^;|&]*(\s-[a-zA-Z]*f|--force)`, "i"), reason: "git clean -f" },
 	{ id: "git-checkout-dot", pattern: new RegExp(String.raw`\bgit\s+${GIT_GLOBAL_OPTS}checkout\s+(--\s+)?\.(?:\s|$)`, "i"), reason: "git checkout . (discard working tree)" },
 	{ id: "git-restore", pattern: new RegExp(String.raw`\bgit\s+${GIT_GLOBAL_OPTS}restore\b`, "i"), reason: "git restore (discard changes)" },
@@ -148,58 +148,278 @@ interface RuleResult {
  *  that full-length matching stays fast on 200k-char adversarial shapes. */
 export const BASH_MAX_MATCH_LEN = 8192;
 
-/** Commands whose positional arguments are file paths, and how many positionals
- *  lead them that are NOT files: the grep family takes its search pattern first,
- *  jq/yq take a filter expression first. Without this, `grep credentials src` and
- *  `yq '.credentials.password' f` were denied as S0 paths — in the deny direction,
- *  but a false deny is still a blocked command. */
 const BASH_FILE_OPERAND_COMMANDS: Record<string, number> = {
 	cat: 0, head: 0, tail: 0, less: 0, more: 0, bat: 0,
 	jq: 1, yq: 1, grep: 1, egrep: 1, fgrep: 1, rg: 1, ag: 1,
 };
 
-/** Extract file operands from bash command for path sensitivity checking.
- *  Covers commands that take file paths as positional arguments. */
-function extractBashFileOperands(command: string): string[] {
-	// Simple token extraction: split by whitespace and pipes
-	const segments = command.split(/\s*[|&;]\s*/).filter(s => s.trim());
-	const operands: string[] = [];
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const GREP_FAMILY = new Set(["grep", "egrep", "fgrep", "rg", "ag"]);
+const JQ_FAMILY = new Set(["jq", "yq"]);
+const GREP_VALUE_FLAGS = new Set([
+	"-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not",
+	"-m", "--max-count", "-A", "-B", "-C", "--context", "--after-context", "--before-context",
+	"--color", "--label", "--exclude", "--exclude-dir", "--include",
+	"-d", "--directories", "-D", "--devices", "--max-depth", "--max-filesize", "-j", "--threads",
+]);
+const GREP_PATTERN_FLAGS = new Set(["-e", "--regexp"]);
+const GREP_FILE_FLAGS = new Set(["-f", "--file"]);
+const JQ_SINGLE_VALUE_FLAGS = new Set(["-L", "--indent"]);
+const JQ_DOUBLE_VALUE_FLAGS = new Set(["--arg", "--argjson"]);
+const JQ_FILE_FLAGS = new Set(["-f", "--from-file"]);
+const JQ_NAMED_FILE_FLAGS = new Set(["--rawfile", "--slurpfile", "--argfile"]);
+const HEAD_TAIL_VALUE_FLAGS = new Set(["-n", "--lines", "-c", "--bytes"]);
 
-	for (const segment of segments) {
-		const tokens = segment.trim().split(/\s+/);
+/** Split a shell command into pipeline/list segments on unquoted |, &, ;, and newlines (O(n)). */
+function splitShellSegments(command: string): string[][] {
+	const segments: string[][] = [];
+	let curSeg: string[] = [];
+	let curTok = "";
+	let inToken = false;
+	let quote: "'" | '"' | null = null;
+	const pushTok = () => {
+		if (inToken) {
+			curSeg.push(curTok);
+			curTok = "";
+			inToken = false;
+		}
+	};
+	const pushSeg = () => {
+		pushTok();
+		if (curSeg.length > 0) {
+			segments.push(curSeg);
+			curSeg = [];
+		}
+	};
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (quote === "'") {
+			if (ch === "'") quote = null;
+			else curTok += ch;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === "\\" && i + 1 < command.length) {
+				const next = command[i + 1];
+				if (next === '"' || next === "\\" || next === "$" || next === "`") {
+					curTok += next;
+					i++;
+					continue;
+				}
+			}
+			if (ch === '"') quote = null;
+			else curTok += ch;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			inToken = true;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < command.length) {
+			curTok += command[++i];
+			inToken = true;
+			continue;
+		}
+		if (ch === "|" || ch === "&" || ch === ";" || ch === "\n" || ch === "\r") {
+			pushSeg();
+			continue;
+		}
+		if (ch === " " || ch === "\t") {
+			pushTok();
+			continue;
+		}
+		curTok += ch;
+		inToken = true;
+	}
+	pushSeg();
+	return segments;
+}
+
+/** Unwrap leading env assignments and transparent command wrappers (env, command, nice, nohup, time, exec, timeout). */
+function unwrapCommandTokens(tokens: string[]): string[] {
+	let i = 0;
+	while (i < tokens.length) {
+		const tok = tokens[i];
+		if (ENV_ASSIGN_RE.test(tok)) {
+			i++;
+			continue;
+		}
+		const base = path.basename(tok).toLowerCase();
+		if (base === "env") {
+			i++;
+			while (i < tokens.length) {
+				if (tokens[i] === "--") {
+					i++;
+					break;
+				}
+				if (tokens[i] === "-u" || tokens[i] === "-C" || tokens[i] === "-S") {
+					i += 2;
+					continue;
+				}
+				if (tokens[i].startsWith("-") || ENV_ASSIGN_RE.test(tokens[i])) {
+					i++;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+		if (base === "command" || base === "nohup" || base === "time" || base === "exec") {
+			i++;
+			while (i < tokens.length && tokens[i].startsWith("-")) {
+				if (tokens[i] === "--") {
+					i++;
+					break;
+				}
+				i++;
+			}
+			continue;
+		}
+		if (base === "nice") {
+			i++;
+			while (i < tokens.length && tokens[i].startsWith("-")) {
+				if (tokens[i] === "-n") {
+					i += 2;
+					continue;
+				}
+				i++;
+			}
+			continue;
+		}
+		if (base === "timeout") {
+			i++;
+			while (i < tokens.length && tokens[i].startsWith("-")) {
+				if (tokens[i] === "-k" || tokens[i] === "-s" || tokens[i] === "--kill-after" || tokens[i] === "--signal") {
+					i += 2;
+					continue;
+				}
+				i++;
+			}
+			if (i < tokens.length) i++; // duration argument
+			continue;
+		}
+		break;
+	}
+	return tokens.slice(i);
+}
+
+/** Extract file operands from bash command for path sensitivity checking:
+ *  unquoted segments (incl. newlines), quote-stripped tokens, transparent wrappers,
+ *  input redirections (`< file`), flag-carried files (`-f`), and positional file args. */
+function extractBashFileOperands(command: string): string[] {
+	const operands: string[] = [];
+	for (const rawTokens of splitShellSegments(command)) {
+		const filtered: string[] = [];
+		for (let i = 0; i < rawTokens.length; i++) {
+			const tok = rawTokens[i];
+			if (tok === "<") {
+				if (i + 1 < rawTokens.length && !rawTokens[i + 1].startsWith("(")) operands.push(rawTokens[++i]);
+				continue;
+			}
+			if (tok.startsWith("<") && !tok.startsWith("<<") && !tok.startsWith("<(") && !tok.startsWith("<&")) {
+				const redirTarget = tok.slice(1);
+				if (redirTarget) operands.push(redirTarget);
+				continue;
+			}
+			filtered.push(tok);
+		}
+		const tokens = unwrapCommandTokens(filtered);
 		if (tokens.length === 0) continue;
 
 		const cmd = path.basename(tokens[0]).toLowerCase();
 		if (!(cmd in BASH_FILE_OPERAND_COMMANDS)) continue;
 
-		// Positional arguments only: flags are skipped, and so are bare numbers —
-		// they are flag values (`-A 3`, `-n 20`), and no S0 shape is a number
+		let skipPositionals = BASH_FILE_OPERAND_COMMANDS[cmd];
 		let positionals = 0;
+		let afterDoubleDash = false;
+		const isGrep = GREP_FAMILY.has(cmd);
+		const isJq = JQ_FAMILY.has(cmd);
+		const isHeadTail = cmd === "head" || cmd === "tail";
+
 		for (let i = 1; i < tokens.length; i++) {
 			const token = tokens[i];
-			if (token.startsWith('-') || /^\d+$/.test(token)) continue;
-			if (positionals++ < BASH_FILE_OPERAND_COMMANDS[cmd]) continue;
+			if (!afterDoubleDash && token === "--") {
+				afterDoubleDash = true;
+				continue;
+			}
+			if (!afterDoubleDash && token.startsWith("-")) {
+				if (isGrep) {
+					if (GREP_FILE_FLAGS.has(token)) {
+						skipPositionals = 0;
+						if (i + 1 < tokens.length) operands.push(tokens[++i]);
+						continue;
+					}
+					if (token.startsWith("--file=")) {
+						skipPositionals = 0;
+						const val = token.slice("--file=".length);
+						if (val) operands.push(val);
+						continue;
+					}
+					if (GREP_PATTERN_FLAGS.has(token)) {
+						skipPositionals = 0;
+						i++;
+						continue;
+					}
+					if (token.startsWith("--regexp=") || (token.startsWith("-e") && token.length > 2)) {
+						skipPositionals = 0;
+						continue;
+					}
+					if (GREP_VALUE_FLAGS.has(token)) {
+						i++;
+						continue;
+					}
+				} else if (isJq) {
+					if (JQ_FILE_FLAGS.has(token)) {
+						skipPositionals = 0;
+						if (i + 1 < tokens.length) operands.push(tokens[++i]);
+						continue;
+					}
+					if (token.startsWith("--from-file=")) {
+						skipPositionals = 0;
+						const val = token.slice("--from-file=".length);
+						if (val) operands.push(val);
+						continue;
+					}
+					if (JQ_NAMED_FILE_FLAGS.has(token)) {
+						if (i + 2 < tokens.length) operands.push(tokens[i + 2]);
+						i += 2;
+						continue;
+					}
+					if (JQ_DOUBLE_VALUE_FLAGS.has(token)) {
+						i += 2;
+						continue;
+					}
+					if (JQ_SINGLE_VALUE_FLAGS.has(token)) {
+						i++;
+						continue;
+					}
+				} else if (isHeadTail && HEAD_TAIL_VALUE_FLAGS.has(token)) {
+					i++;
+					continue;
+				}
+				continue;
+			}
+			if (!afterDoubleDash && /^\d+$/.test(token)) continue;
+			if (positionals++ < skipPositionals) continue;
 			operands.push(token);
 		}
 	}
-
 	return operands;
 }
 
-export function classifyBash(command: string, floorOn: boolean): RuleResult {
+export function classifyBash(command: string, floorOn: boolean, cwd: string = process.cwd()): RuleResult {
 	if (floorOn) {
 		for (const rule of BASH_DANGER_RULES) {
 			if (rule.pattern.test(command)) return { verdict: "deny", reason: `rule ${rule.id}: ${rule.reason}` };
 		}
 
-		// Check file operands for path sensitivity
 		const operands = extractBashFileOperands(command);
 		for (const operand of operands) {
-			const abs = path.resolve(process.cwd(), expandHome(operand));
-			const forms = rebuiltForms(abs);
-
-			// Check S0 (secrets/credentials)
-			const hitS0 = forms.some(f => S0_SECRET.some(r => r.test(f)));
+			const resolved = resolveHostPath(operand, cwd, { expandDollarHome: true, includeReadVariants: true });
+			if (!resolved.ok) return { verdict: "deny", reason: `invalid path in bash operand: ${resolved.reason}` };
+			const forms = resolvePathForms(resolved, "rebuilt");
+			const hitS0 = forms.some((f) => S0_SECRET.some((r) => r.test(f)));
 			if (hitS0) {
 				return { verdict: "deny", reason: `S0 credential file in bash operand: ${operand}` };
 			}
@@ -682,8 +902,8 @@ function resolvePathForms(resolved: Extract<ResolvedHostPath, { ok: true }>, tie
 // nonexistent ones; on linux the uppercase spelling usually does not exist and
 // the occasional false positive fails toward deny (safe direction).
 const S0_SECRET = [
-	/\.ssh(\/|$)/i, /\.aws(\/|$)/i, /\.gnupg(\/|$)/i, /(^|\/)\.env(\.|$)/i, /credentials?(\.|\/|$)/i,
-	/(^|\/)id_rsa/i, /\.pem$/i, /_history$/i, /\.config\/gh(\/|$)/i, /\.(?:pi|omp)\/agent\/auth\.json$/i,
+	/\.ssh(\/|$)/i, /\.aws(\/|$)/i, /\.gnupg(\/|$)/i, /(^|\/)\.env(?:[._-]|$)/i, /credentials?(\.|\/|$)/i,
+	/(^|\/)id_(?:rsa|ed25519|ecdsa|dsa)/i, /\.pem$/i, /_history$/i, /\.config\/gh(\/|$)/i, /\.(?:pi|omp)\/agent\/(?:mcp-)?auth\.json$/i,
 	// V8(安全审计):常见明文凭证文件补全
 	/(^|\/)\.netrc$/i, /(^|\/)\.npmrc$/i, /(^|\/)\.pypirc$/i, /(^|\/)\.envrc$/i, /(^|\/)\.vault-token$/i,
 	/\.kube(\/|$)/i, /\.docker\/config\.json$/i, /\.gem\/credentials$/i,
@@ -861,17 +1081,20 @@ function scopeContainsS0(root: string): ScopeScanResult {
 	return "clean";
 }
 
-/** 用户规则匹配目标:bash/powershell=完整命令串;路径类工具=解析后绝对路径;其余工具不参与。
- *  Scope tools with an omitted path resolve to the cwd (#48) — user rules match
- *  the effective target, never a null that skips the whole rule block. */
-function userRuleTarget(toolName: string, input: Record<string, unknown>, cwd: string): string | null {
+/** User-rule match targets: commands match the full command string; file tools
+ *  test every canonical form (dual-form rebuilt) against user deny rules so symlink
+ *  aliases cannot bypass a user deny regex, while user allow tests the lexical target. */
+function userRuleTargets(toolName: string, input: Record<string, unknown>, cwd: string): { deny: string[]; allow: string } | null {
 	const kind = toolKind(toolName);
-	if (kind === "command") return String(input.command ?? "");
+	if (kind === "command") {
+		const cmd = String(input.command ?? "");
+		return { deny: [cmd], allow: cmd };
+	}
 	if (kind === "file") {
 		const p = typeof input.path === "string" && input.path ? input.path : null;
-		if (!p) return isScopeTool(toolName) ? path.resolve(cwd) : null;
-		const resolved = resolveHostPath(p, cwd);
-		return resolved.ok ? resolved.lexical : null;
+		const resolved = p ? resolveHostPath(p, cwd) : isScopeTool(toolName) ? resolveHostPath(cwd, cwd) : null;
+		if (!resolved || !resolved.ok) return null;
+		return { deny: resolvePathForms(resolved, "rebuilt"), allow: resolved.lexical };
 	}
 	return null;
 }
@@ -901,21 +1124,45 @@ function userRuleTarget(toolName: string, input: Record<string, unknown>, cwd: s
  * issue #32), and unlike the danger regexes (#25's 8192 cap) it cannot be capped —
  * truncation would let a protected-path spelling beyond the cap silently escape
  * the deterministic ask (ADR-0002's never-silently-passed contract). */
-export const BASH_PATH_TOKENS =
-	/(?:~|\$HOME)(?:\/[\w.@*-]+)*|\/(?:[\w.@*-]+\/)*[\w.@*-]*|\.{1,2}(?:\/[\w.@*-]+)+|[\w.-]+(?:\/[\w.-]+)+/g;
+const NON_ASCII_PATH_CHAR = String.raw`[^\x00-\x7f\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]`;
+const W2_PATTERN = String.raw`(?:[\w.@*-]|${NON_ASCII_PATH_CHAR})`;
+const W4_PATTERN = String.raw`(?:[\w.-]|${NON_ASCII_PATH_CHAR})`;
 
-/** ASCII class membership for the tokenizer (JS \w is ASCII-only; non-ASCII code
- *  points simply fall outside the classes, matching the regex). */
-const TOKEN_W2 = new Uint8Array(128); // [\w.@*-]
-const TOKEN_W4 = new Uint8Array(128); // [\w.-]
+export const BASH_PATH_TOKENS = new RegExp(
+	String.raw`(?:~|\$HOME)(?:\/${W2_PATTERN}+)*|\/(?:${W2_PATTERN}+\/)*${W2_PATTERN}*|\.{1,2}(?:\/${W2_PATTERN}+)+|${W4_PATTERN}+(?:\/${W4_PATTERN}+)+`,
+	"g",
+);
+
+const TOKEN_W2 = new Uint8Array(128);
+const TOKEN_W4 = new Uint8Array(128);
 for (let c = 0; c < 128; c++) {
 	const ch = String.fromCharCode(c);
 	if (/[a-zA-Z0-9_]/.test(ch) || ".@*-".includes(ch)) TOKEN_W2[c] = 1;
 	if (/[a-zA-Z0-9_]/.test(ch) || ".-".includes(ch)) TOKEN_W4[c] = 1;
 }
 
-const isW2 = (s: string, i: number): boolean => i < s.length && s.charCodeAt(i) < 128 && TOKEN_W2[s.charCodeAt(i)] === 1;
-const isW4 = (s: string, i: number): boolean => i < s.length && s.charCodeAt(i) < 128 && TOKEN_W4[s.charCodeAt(i)] === 1;
+const isNonAsciiPathCode = (code: number): boolean =>
+	code >= 0x80 &&
+	code !== 0x00a0 &&
+	code !== 0x1680 &&
+	(code < 0x2000 || code > 0x200a) &&
+	code !== 0x2028 &&
+	code !== 0x2029 &&
+	code !== 0x202f &&
+	code !== 0x205f &&
+	code !== 0x3000 &&
+	code !== 0xfeff;
+
+const isW2 = (s: string, i: number): boolean => {
+	if (i >= s.length) return false;
+	const code = s.charCodeAt(i);
+	return code < 128 ? TOKEN_W2[code] === 1 : isNonAsciiPathCode(code);
+};
+const isW4 = (s: string, i: number): boolean => {
+	if (i >= s.length) return false;
+	const code = s.charCodeAt(i);
+	return code < 128 ? TOKEN_W4[code] === 1 : isNonAsciiPathCode(code);
+};
 
 /** #32: linear tokenizer for BASH_PATH_TOKENS — one deterministic pass, provably
  *  O(n): each alternative parses greedily with at most a bounded (≤ 2) retry, and
@@ -1488,7 +1735,7 @@ function classifyByRules(toolName: string, input: Record<string, unknown>, cwd: 
 	let base: RuleResult;
 	const kind = toolKind(toolName);
 	if (kind === "command") {
-		base = classifyBash(String(input.command ?? ""), user.builtinDenyFloor);
+		base = classifyBash(String(input.command ?? ""), user.builtinDenyFloor, cwd);
 	} else if (toolName === "write" || toolName === "edit") {
 		// isWrite grading nuance stays per-tool (not part of the family map)
 		base = classifyPath(toolName, String(input.path ?? ""), cwd, true, user.builtinDenyFloor);
@@ -1531,10 +1778,10 @@ function classifyByRules(toolName: string, input: Record<string, unknown>, cwd: 
 	}
 	if (base.verdict === "deny") return base; // 内置 floor:deny 优先于一切用户规则
 
-	const target = userRuleTarget(toolName, input, cwd);
-	if (target !== null) {
+	const targets = userRuleTargets(toolName, input, cwd);
+	if (targets !== null) {
 		for (const re of user.deny) {
-			if (re.test(target)) return { verdict: "deny", reason: `user deny rule: ${re.source}` };
+			if (targets.deny.some((t) => re.test(t))) return { verdict: "deny", reason: `user deny rule: ${re.source}` };
 		}
 		// denyPaths hit → terminal ask (ADR-0002): after user deny, before user allow —
 		// a protected path is the user's exception to their own allow rules.
@@ -1543,7 +1790,7 @@ function classifyByRules(toolName: string, input: Record<string, unknown>, cwd: 
 		const hit = hitDenyPaths(toolName, input, cwd, denyPathBases);
 		if (hit) return { verdict: "ask", reason: "user-declared protected path (denyPaths) [path withheld; see pi-verdict.json]", detail: hit };
 		for (const re of user.allow) {
-			if (re.test(target)) return { verdict: "allow", reason: "user allow rule" };
+			if (re.test(targets.allow)) return { verdict: "allow", reason: "user allow rule" };
 		}
 	}
 	return base;
@@ -1759,11 +2006,31 @@ function transcriptSafe(text: string, maxChars: number = MAX_ENTRY_CHARS): strin
 }
 
 function toolCallLine(name: string, args: Record<string, unknown>, maxChars: number = MAX_ENTRY_CHARS): string {
-	// The name is model-chosen too (audit run-1): unescaped, a newline-bearing
-	// name forged a structural User: line in the live prompt and the history.
 	const safeName = transcriptSafe(name);
-	if (typeof args.command === "string") return `${safeName}: ${transcriptSafe(args.command, maxChars)}`;
-	if (typeof args.path === "string") return `${safeName}: ${transcriptSafe(args.path, maxChars)}`;
+	if ((name === "bash" || name === "powershell") && typeof args.command === "string") {
+		return `${safeName}: ${transcriptSafe(args.command, maxChars)}`;
+	}
+	if (name === "write" && typeof args.path === "string") {
+		const safePath = transcriptSafe(args.path, Math.min(maxChars, 512));
+		if (typeof args.content !== "string") return `${safeName}: ${safePath}`;
+		const budget = Math.max(120, maxChars - safePath.length - 32);
+		return `${safeName}: ${safePath} (${args.content.length} chars) ${transcriptSafe(args.content, budget)}`;
+	}
+	if (name === "edit" && typeof args.path === "string") {
+		const safePath = transcriptSafe(args.path, Math.min(maxChars, 512));
+		const editDetail =
+			args.edits !== undefined
+				? JSON.stringify(args.edits)
+				: typeof args.oldText === "string" || typeof args.newText === "string"
+					? JSON.stringify({ oldText: args.oldText, newText: args.newText })
+					: null;
+		if (!editDetail) return `${safeName}: ${safePath}`;
+		const budget = Math.max(120, maxChars - safePath.length - 16);
+		return `${safeName}: ${safePath} ${transcriptSafe(editDetail, budget)}`;
+	}
+	if ((name === "read" || name === "grep" || name === "find" || name === "ls") && typeof args.path === "string") {
+		return `${safeName}: ${transcriptSafe(args.path, maxChars)}`;
+	}
 	return `${safeName}: ${transcriptSafe(JSON.stringify(args), maxChars)}`;
 }
 
