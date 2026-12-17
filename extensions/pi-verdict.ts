@@ -1088,6 +1088,8 @@ interface ProtectedSet {
 	runtimeWritePrefixes: string[];
 	/** bash/powershell 命令串危险特征(子串匹配,可绕——变更检测兜底) */
 	bashPatterns: RegExp[];
+	/** Path-qualified patterns for scanning embedded command/URI strings in MCP/custom tool inputs */
+	embeddedPathPatterns: RegExp[];
 	/** 变更检测基线(词法路径 + 类别;session_start 时快照全文) */
 	watchBases: Array<{ file: string; kind: WatchKind }>;
 }
@@ -1212,58 +1214,49 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 		}
 	}
 	const extForms = [...extTargets];
-
-	// bash 命令串特征:文件名字面量(任何拼写变体都含它)+ 安装副本路径变体
-	const bashPatterns: RegExp[] = [/pi-verdict\.json/];
-	if (extForms.length > 0) {
-		const home = os.homedir();
-		const alts = new Set<string>(extForms.map(escapeRegExp));
-		for (const f of extForms) {
+	const caseFlags = CASE_INSENSITIVE_FS ? "i" : "";
+	const home = os.homedir();
+	const agentBasesAll = [...new Set(baseForms(agentDir))];
+	const buildPathPattern = (forms: string[]): RegExp | null => {
+		if (forms.length === 0) return null;
+		const alts = new Set<string>(forms.map(escapeRegExp));
+		for (const f of forms) {
 			if (f.startsWith(home + path.sep)) {
-				const rel = f.slice(home.length + 1);
-				alts.add(escapeRegExp("~/" + rel));
-				alts.add("\\$HOME/" + escapeRegExp(rel));
+				const rel = escapeRegExp(f.slice(home.length + 1));
+				alts.add(escapeRegExp("~/") + rel);
+				alts.add("\\$HOME/" + rel);
+				alts.add("\\$\\{HOME\\}/" + rel);
 			}
-			// $PI_CODING_AGENT_DIR 变体:词法与 realpath 两种基名列举(符号链接目录容忍)
-			for (const base of new Set(baseForms(agentDir))) {
+			for (const base of agentBasesAll) {
 				if (f.startsWith(base + path.sep)) {
-					alts.add("\\$PI_CODING_AGENT_DIR/" + escapeRegExp(f.slice(base.length + 1)));
+					const rel = escapeRegExp(f.slice(base.length + 1));
+					alts.add("\\$PI_CODING_AGENT_DIR/" + rel);
+					alts.add("\\$\\{PI_CODING_AGENT_DIR\\}/" + rel);
 				}
 			}
 		}
-		bashPatterns.push(new RegExp(`(?:${[...alts].join("|")})`));
-	}
+		return new RegExp(`(?:${[...alts].join("|")})`, caseFlags);
+	};
 
-	// #54 verdicts dir: gate-owned audit storage. Writes ride the normal prefixes;
-	// reads are denied separately — records carry raw model output (including
-	// fail-closed failures) that must not flow back into agent context. Deliberately
-	// NOT added to watchBases: the log legitimately grows every adjudication, so a
-	// snapshot diff would false-positive as tampering.
+	const configForms = baseForms(configPath);
+	const configPathRe = buildPathPattern(configForms);
+	const extPathRe = buildPathPattern(extForms);
 	const verdictsForms = baseForms(path.join(agentDir, "verdicts"));
 	for (const f of verdictsForms) prefixes.add(f);
-	const home = os.homedir();
-	const vAlts = new Set<string>(verdictsForms.map(escapeRegExp));
-	for (const f of verdictsForms) {
-		if (f.startsWith(home + path.sep)) {
-			const rel = f.slice(home.length + 1);
-			vAlts.add(escapeRegExp("~/" + rel));
-			vAlts.add("\\$HOME/" + escapeRegExp(rel));
-		}
-		for (const base of baseForms(agentDir)) {
-			if (f.startsWith(base + path.sep)) vAlts.add("\\$PI_CODING_AGENT_DIR/" + escapeRegExp(f.slice(base.length + 1)));
-		}
-	}
-	bashPatterns.push(new RegExp(`(?:${[...vAlts].join("|")})`));
+	const verdictsPathRe = buildPathPattern(verdictsForms);
 
-	// ADR-0008: <agentDir>/sessions is pi's own runtime output tree (subagent
-	// artifacts live there); write/edit grade as deterministic allow. The prefix
-	// uses the ancestor-rebuild tier (rebuiltForms), matching the target-side
-	// forms: sessions/ may not exist yet on a fresh install, and an allow-grade
-	// exemption must not hinge on directory existence (baseForms alone would
-	// miss the firmlink real form and silently void the exemption).
+	const bashPatterns: RegExp[] = [new RegExp("pi-verdict\\.json", caseFlags)];
+	if (extPathRe) bashPatterns.push(extPathRe);
+	if (verdictsPathRe) bashPatterns.push(verdictsPathRe);
+
+	const embeddedPathPatterns: RegExp[] = [];
+	if (configPathRe) embeddedPathPatterns.push(configPathRe);
+	if (extPathRe) embeddedPathPatterns.push(extPathRe);
+	if (verdictsPathRe) embeddedPathPatterns.push(verdictsPathRe);
+
 	const runtimeWritePrefixes = rebuiltForms(path.join(agentDir, "sessions"));
 
-	return { exact: [...exact], prefixes: [...prefixes], readPrefixes: verdictsForms, runtimeWritePrefixes, bashPatterns, watchBases };
+	return { exact: [...exact], prefixes: [...prefixes], readPrefixes: verdictsForms, runtimeWritePrefixes, bashPatterns, embeddedPathPatterns, watchBases };
 }
 
 /** Does the resolved write path hit the protected set (realpath guards against
@@ -1274,9 +1267,9 @@ export function isProtectedWritePath(rawPath: string, cwd: string, prot: Protect
 	const resolved = resolveHostPath(rawPath, cwd);
 	if (!resolved.ok) return true;
 	for (const c of resolvePathForms(resolved, "rebuilt")) {
-		if (prot.exact.includes(c)) return true;
+		if (prot.exact.some((e) => pathEquals(c, e))) return true;
 		for (const p of prot.prefixes) {
-			if (c === p || c.startsWith(p + path.sep)) return true;
+			if (pathEquals(c, p) || pathStartsWith(c, p)) return true;
 		}
 	}
 	return false;
@@ -1294,9 +1287,42 @@ export function isProtectedReadPath(rawPath: string | undefined, cwd: string, pr
 	if (!resolved.ok) return true;
 	for (const c of resolvePathForms(resolved, "rebuilt")) {
 		for (const p of prot.readPrefixes) {
-			if (c === p || c.startsWith(p + path.sep)) return true;
+			if (pathEquals(c, p) || pathStartsWith(c, p)) return true;
 			if (subtree && pathStartsWith(p, c)) return true;
 		}
+	}
+	return false;
+}
+
+const MAX_SELF_PROTECT_NODES = 100_000;
+const EMBEDDED_FILE_URI_RE = /file:\/\/[^\s"'`<>]+/gi;
+
+function collectInputStrings(root: unknown): { strings: string[]; truncated: boolean } {
+	const strings: string[] = [];
+	const stack: unknown[] = [root];
+	let visited = 0;
+	while (stack.length > 0) {
+		if (++visited > MAX_SELF_PROTECT_NODES) return { strings, truncated: true };
+		const cur = stack.pop();
+		if (typeof cur === "string") {
+			if (cur.length > 0) strings.push(cur);
+		} else if (Array.isArray(cur)) {
+			for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
+		} else if (cur !== null && typeof cur === "object") {
+			for (const v of Object.values(cur as Record<string, unknown>)) stack.push(v);
+		}
+	}
+	return { strings, truncated: false };
+}
+
+function hitsProtectedString(v: string, cwd: string, prot: ProtectedSet): boolean {
+	if (isProtectedReadPath(v, cwd, prot, true) || isProtectedWritePath(v, cwd, prot)) return true;
+	if (prot.embeddedPathPatterns.some((re) => re.test(v))) return true;
+	for (const m of v.matchAll(EMBEDDED_FILE_URI_RE)) {
+		if (isProtectedReadPath(m[0], cwd, prot, false) || isProtectedWritePath(m[0], cwd, prot)) return true;
+	}
+	for (const tok of bashPathTokens(v)) {
+		if (isProtectedReadPath(tok, cwd, prot, false) || isProtectedWritePath(tok, cwd, prot)) return true;
 	}
 	return false;
 }
@@ -1343,18 +1369,16 @@ function selfProtectCheck(toolName: string, input: Record<string, unknown>, cwd:
 			return null;
 		}
 		default: {
-			// MCP/custom tools skip the name-keyed dispatch, but their inputs still
-			// name paths: scan string values against the protected sets so the
-			// documented unconditional verdicts/config deny binds them too (audit
-			// run-1). Deny-direction over-approximation only — a protected-shaped
-			// string in any field blocks; there is no allow-grade counterpart.
-			for (const v of Object.values(input)) {
-				if (typeof v !== "string") continue;
-				if (isProtectedReadPath(v, cwd, prot) || isProtectedWritePath(v, cwd, prot)) {
-					return { verdict: "deny", reason: `self-protection layer (#54/ADR-0001): ${v} names a gate-protected path (verdict audit records / the gate's own files) — agent-side access is denied regardless of tool kind` };
+			const { strings, truncated } = collectInputStrings(input);
+			for (const v of strings) {
+				if (hitsProtectedString(v, cwd, prot)) {
+					return { verdict: "deny", reason: `self-protection layer (#54/ADR-0001): ${v.slice(0, 200)} names a gate-protected path (verdict audit records / the gate's own files) — agent-side access is denied regardless of tool kind` };
 				}
 			}
-			return null; // 其余 MCP/自定义工具不经规则层(ADR-0001:由变更检测兜底)
+			if (truncated) {
+				return { verdict: "deny", reason: `self-protection layer (#54/ADR-0001): tool input exceeded safe inspection bounds (${MAX_SELF_PROTECT_NODES} nodes)` };
+			}
+			return null;
 		}
 	}
 }

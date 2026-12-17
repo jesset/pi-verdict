@@ -4262,4 +4262,107 @@ describe("P0 security fixes (C-2 npm layout, H-1 .pi project entry points, H-2 s
 	});
 });
 
+describe("P1 self-protection hardening (H-3 case-insensitivity, H-4 deep MCP input scanning)", () => {
+	test("H-3: case-variant nonexistent config/verdicts paths and uppercase bash commands deny at layer 0 on case-insensitive FS", async () => {
+		if (process.platform !== "darwin" && process.platform !== "win32") return;
+		await withTempDir(".pv-h3-", async (dir) => {
+			const agent = path.join(dir, ".pi", "agent");
+			const own = path.join(agent, "extensions", "pi-verdict.ts");
+			fs.mkdirSync(path.join(agent, "config"), { recursive: true });
+			fs.mkdirSync(path.join(agent, "extensions"), { recursive: true });
+			fs.writeFileSync(own, "// gate");
+			// config/pi-verdict.json and verdicts/ do NOT exist yet
+			const prot = buildProtectedSet(agent, own);
+
+			expect(isProtectedWritePath(path.join(agent, "config", "PI-VERDICT.JSON"), dir, prot)).toBe(true);
+			expect(isProtectedWritePath(path.join(agent, "VERDICTS", "a.jsonl"), dir, prot)).toBe(true);
+			expect(isProtectedReadPath(path.join(agent, "VERDICTS", "a.jsonl"), dir, prot)).toBe(true);
+
+			setConfig({ codemodeNestedCalls: "rules-only" });
+			const state = new SessionState(prot, undefined, agent);
+			const env = {
+				cwd: dir,
+				hasUI: true,
+				getModel: () => null,
+				complete: (async () => {
+					throw new Error("unreachable");
+				}) as any,
+				host: { getBranch: () => [], getSessionId: () => "s1" },
+			};
+			for (const cmd of [
+				`cat ${path.join(agent, "VERDICTS", "S1.JSONL")}`,
+				`echo {} > ${path.join(agent, "CONFIG", "PI-VERDICT.JSON")}`,
+				`cat \${PI_CODING_AGENT_DIR}/VERDICTS/S1.JSONL`,
+			]) {
+				const v = await adjudicate(state, { toolName: "bash", input: { command: cmd }, toolCallId: "p/1", parentToolCallId: "p" }, env);
+				expect(v.verdict, cmd).toBe("deny");
+				expect(v.source, cmd).toBe("rule");
+			}
+		});
+	});
+
+	test("H-4: MCP/custom tools with nested arrays, nested objects, ancestor dirs, or embedded commands/URIs deny at layer 0 without false-blocking benign text", async () => {
+		await withTempDir(".pv-h4-", async (dir) => {
+			const agent = path.join(dir, ".pi", "agent");
+			const proj = path.join(dir, "proj");
+			const own = path.join(agent, "extensions", "pi-verdict.ts");
+			const cfg = path.join(agent, "config", "pi-verdict.json");
+			const verd = path.join(agent, "verdicts", "s1.jsonl");
+			fs.mkdirSync(path.join(agent, "config"), { recursive: true });
+			fs.mkdirSync(path.join(agent, "extensions"), { recursive: true });
+			fs.mkdirSync(path.join(agent, "verdicts"), { recursive: true });
+			fs.mkdirSync(proj, { recursive: true });
+			fs.writeFileSync(own, "// gate");
+			fs.writeFileSync(cfg, "{}");
+			fs.writeFileSync(verd, "{}\n");
+
+			const prot = buildProtectedSet(agent, own);
+			setConfig({ ignoreTools: ["mcp__fs__read_multiple", "mcp__fs__grep", "mcp__shell__exec", "todo"] });
+			const state = new SessionState(prot, undefined, agent);
+			let modelCalls = 0;
+			const env = {
+				cwd: proj,
+				hasUI: true,
+				getModel: () => {
+					modelCalls++;
+					return null;
+				},
+				complete: (async () => {
+					throw new Error("unreachable");
+				}) as any,
+				host: { getBranch: () => [], getSessionId: () => "s1" },
+			};
+
+			const blocked: Array<[string, Record<string, unknown>]> = [
+				["mcp__fs__read_multiple", { paths: [verd] }],
+				["mcp__fs__read", { options: { target: { path: cfg } } }],
+				["mcp__fs__grep", { path: agent }],
+				["mcp__fs__grep", { path: "/" }],
+				["mcp__shell__exec", { cmd: `cat ${verd}` }],
+				["mcp__shell__exec", { cmd: `echo {} > ${cfg}` }],
+				["mcp__shell__exec", { cmd: `cat file://${verd.replace("/.pi/", "/%2epi/")}` }],
+			];
+			for (const [tool, input] of blocked) {
+				modelCalls = 0;
+				const v = await adjudicate(state, { toolName: tool, input }, env);
+				expect(v.verdict, `${tool} ${JSON.stringify(input)}`).toBe("deny");
+				expect(v.source, `${tool} ${JSON.stringify(input)}`).toBe("rule");
+				expect(modelCalls).toBe(0);
+			}
+
+			// benign control: plain text mentioning filename, slash prose, and empty string in an ignored tool pass
+			modelCalls = 0;
+			const vBenign = await adjudicate(
+				state,
+				{ toolName: "todo", input: { subject: "Review pi-verdict.json docs", description: "Compare A / B in src/app.ts", note: "" } },
+				env,
+			);
+			expect(vBenign.verdict).toBe("allow");
+			expect(vBenign.source).toBe("rule");
+			expect(modelCalls).toBe(0);
+		});
+	});
+});
+
+
 
