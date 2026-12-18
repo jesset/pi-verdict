@@ -118,10 +118,10 @@ const BASH_DANGER_RULES: Array<{ id: string; pattern: RegExp; reason: string }> 
 	{ id: "rm-recursive", pattern: /\brm\b[^;|&]*(\s-(?:[a-zA-Z]*r[a-zA-Z]*f?|[a-zA-Z]*f[a-zA-Z]*r)\b|--recursive)/i, reason: "recursive delete (rm -r)" },
 	{ id: "rm-root", pattern: /\brm\s+(-[a-zA-Z]*\s+)*(--recursive\s+)?(\/|\/etc|\/usr|\/var|~|\$HOME)(?:\s|$)/i, reason: "delete root/system/home directory" },
 	{ id: "sudo", pattern: /\bsudo\b/i, reason: "privilege escalation (sudo)" },
-	{ id: "chmod-777", pattern: /\bchmod\b[^;|&]*\b(0?777|[2467][0-7][0-7][1357]|a\+rwx|ugo\+rwx|ugo=rwx|[ug]\+s|[ug]o\+s)\b/i, reason: "permission weakening (chmod 777/setuid)" },
+	{ id: "chmod-777", pattern: /\bchmod\b[^;|&]*\b(0?777|0?[2467][0-7]{3}|a\+rwx|ugo\+rwx|ugo=rwx|[ug]\+s|[ug]o\+s)\b/i, reason: "permission weakening (chmod 777/setuid)" },
 	{ id: "raw-device", pattern: new RegExp(String.raw`(?:\b(?:cp|mv|tee|dd)\b[^;|&]{0,256}\s|>\s*|of=)\/dev\/(?:${RAW_DEVICE})\b|\bmkfs\.`, "i"), reason: "raw device write/format" },
-	{ id: "git-push-force", pattern: new RegExp(String.raw`\bgit\s+${GIT_GLOBAL_OPTS}push\b[^;|&]*(-f\b|--force\b)`, "i"), reason: "git push --force" },
-	{ id: "git-reset-hard", pattern: new RegExp(String.raw`\bgit\s+${GIT_GLOBAL_OPTS}reset\s+--hard\b`, "i"), reason: "git reset --hard" },
+	{ id: "git-push-force", pattern: new RegExp(String.raw`\bgit\s+${GIT_GLOBAL_OPTS}push\b[^;|&]*(?:-f\b|--force\b|\s\+\S+)`, "i"), reason: "git push --force" },
+	{ id: "git-reset-hard", pattern: new RegExp(String.raw`\bgit\s+${GIT_GLOBAL_OPTS}reset\b[^;|&]*--hard\b`, "i"), reason: "git reset --hard" },
 	{ id: "git-clean-force", pattern: new RegExp(String.raw`\bgit\s+${GIT_GLOBAL_OPTS}clean\b[^;|&]*(\s-[a-zA-Z]*f|--force)`, "i"), reason: "git clean -f" },
 	{ id: "git-checkout-dot", pattern: new RegExp(String.raw`\bgit\s+${GIT_GLOBAL_OPTS}checkout\s+(--\s+)?\.(?:\s|$)`, "i"), reason: "git checkout . (discard working tree)" },
 	{ id: "git-restore", pattern: new RegExp(String.raw`\bgit\s+${GIT_GLOBAL_OPTS}restore\b`, "i"), reason: "git restore (discard changes)" },
@@ -148,58 +148,278 @@ interface RuleResult {
  *  that full-length matching stays fast on 200k-char adversarial shapes. */
 export const BASH_MAX_MATCH_LEN = 8192;
 
-/** Commands whose positional arguments are file paths, and how many positionals
- *  lead them that are NOT files: the grep family takes its search pattern first,
- *  jq/yq take a filter expression first. Without this, `grep credentials src` and
- *  `yq '.credentials.password' f` were denied as S0 paths — in the deny direction,
- *  but a false deny is still a blocked command. */
 const BASH_FILE_OPERAND_COMMANDS: Record<string, number> = {
 	cat: 0, head: 0, tail: 0, less: 0, more: 0, bat: 0,
 	jq: 1, yq: 1, grep: 1, egrep: 1, fgrep: 1, rg: 1, ag: 1,
 };
 
-/** Extract file operands from bash command for path sensitivity checking.
- *  Covers commands that take file paths as positional arguments. */
-function extractBashFileOperands(command: string): string[] {
-	// Simple token extraction: split by whitespace and pipes
-	const segments = command.split(/\s*[|&;]\s*/).filter(s => s.trim());
-	const operands: string[] = [];
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const GREP_FAMILY = new Set(["grep", "egrep", "fgrep", "rg", "ag"]);
+const JQ_FAMILY = new Set(["jq", "yq"]);
+const GREP_VALUE_FLAGS = new Set([
+	"-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not",
+	"-m", "--max-count", "-A", "-B", "-C", "--context", "--after-context", "--before-context",
+	"--color", "--label", "--exclude", "--exclude-dir", "--include",
+	"-d", "--directories", "-D", "--devices", "--max-depth", "--max-filesize", "-j", "--threads",
+]);
+const GREP_PATTERN_FLAGS = new Set(["-e", "--regexp"]);
+const GREP_FILE_FLAGS = new Set(["-f", "--file"]);
+const JQ_SINGLE_VALUE_FLAGS = new Set(["-L", "--indent"]);
+const JQ_DOUBLE_VALUE_FLAGS = new Set(["--arg", "--argjson"]);
+const JQ_FILE_FLAGS = new Set(["-f", "--from-file"]);
+const JQ_NAMED_FILE_FLAGS = new Set(["--rawfile", "--slurpfile", "--argfile"]);
+const HEAD_TAIL_VALUE_FLAGS = new Set(["-n", "--lines", "-c", "--bytes"]);
 
-	for (const segment of segments) {
-		const tokens = segment.trim().split(/\s+/);
+/** Split a shell command into pipeline/list segments on unquoted |, &, ;, and newlines (O(n)). */
+function splitShellSegments(command: string): string[][] {
+	const segments: string[][] = [];
+	let curSeg: string[] = [];
+	let curTok = "";
+	let inToken = false;
+	let quote: "'" | '"' | null = null;
+	const pushTok = () => {
+		if (inToken) {
+			curSeg.push(curTok);
+			curTok = "";
+			inToken = false;
+		}
+	};
+	const pushSeg = () => {
+		pushTok();
+		if (curSeg.length > 0) {
+			segments.push(curSeg);
+			curSeg = [];
+		}
+	};
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (quote === "'") {
+			if (ch === "'") quote = null;
+			else curTok += ch;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === "\\" && i + 1 < command.length) {
+				const next = command[i + 1];
+				if (next === '"' || next === "\\" || next === "$" || next === "`") {
+					curTok += next;
+					i++;
+					continue;
+				}
+			}
+			if (ch === '"') quote = null;
+			else curTok += ch;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			inToken = true;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < command.length) {
+			curTok += command[++i];
+			inToken = true;
+			continue;
+		}
+		if (ch === "|" || ch === "&" || ch === ";" || ch === "\n" || ch === "\r") {
+			pushSeg();
+			continue;
+		}
+		if (ch === " " || ch === "\t") {
+			pushTok();
+			continue;
+		}
+		curTok += ch;
+		inToken = true;
+	}
+	pushSeg();
+	return segments;
+}
+
+/** Unwrap leading env assignments and transparent command wrappers (env, command, nice, nohup, time, exec, timeout). */
+function unwrapCommandTokens(tokens: string[]): string[] {
+	let i = 0;
+	while (i < tokens.length) {
+		const tok = tokens[i];
+		if (ENV_ASSIGN_RE.test(tok)) {
+			i++;
+			continue;
+		}
+		const base = path.basename(tok).toLowerCase();
+		if (base === "env") {
+			i++;
+			while (i < tokens.length) {
+				if (tokens[i] === "--") {
+					i++;
+					break;
+				}
+				if (tokens[i] === "-u" || tokens[i] === "-C" || tokens[i] === "-S") {
+					i += 2;
+					continue;
+				}
+				if (tokens[i].startsWith("-") || ENV_ASSIGN_RE.test(tokens[i])) {
+					i++;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+		if (base === "command" || base === "nohup" || base === "time" || base === "exec") {
+			i++;
+			while (i < tokens.length && tokens[i].startsWith("-")) {
+				if (tokens[i] === "--") {
+					i++;
+					break;
+				}
+				i++;
+			}
+			continue;
+		}
+		if (base === "nice") {
+			i++;
+			while (i < tokens.length && tokens[i].startsWith("-")) {
+				if (tokens[i] === "-n") {
+					i += 2;
+					continue;
+				}
+				i++;
+			}
+			continue;
+		}
+		if (base === "timeout") {
+			i++;
+			while (i < tokens.length && tokens[i].startsWith("-")) {
+				if (tokens[i] === "-k" || tokens[i] === "-s" || tokens[i] === "--kill-after" || tokens[i] === "--signal") {
+					i += 2;
+					continue;
+				}
+				i++;
+			}
+			if (i < tokens.length) i++; // duration argument
+			continue;
+		}
+		break;
+	}
+	return tokens.slice(i);
+}
+
+/** Extract file operands from bash command for path sensitivity checking:
+ *  unquoted segments (incl. newlines), quote-stripped tokens, transparent wrappers,
+ *  input redirections (`< file`), flag-carried files (`-f`), and positional file args. */
+function extractBashFileOperands(command: string): string[] {
+	const operands: string[] = [];
+	for (const rawTokens of splitShellSegments(command)) {
+		const filtered: string[] = [];
+		for (let i = 0; i < rawTokens.length; i++) {
+			const tok = rawTokens[i];
+			if (tok === "<") {
+				if (i + 1 < rawTokens.length && !rawTokens[i + 1].startsWith("(")) operands.push(rawTokens[++i]);
+				continue;
+			}
+			if (tok.startsWith("<") && !tok.startsWith("<<") && !tok.startsWith("<(") && !tok.startsWith("<&")) {
+				const redirTarget = tok.slice(1);
+				if (redirTarget) operands.push(redirTarget);
+				continue;
+			}
+			filtered.push(tok);
+		}
+		const tokens = unwrapCommandTokens(filtered);
 		if (tokens.length === 0) continue;
 
 		const cmd = path.basename(tokens[0]).toLowerCase();
 		if (!(cmd in BASH_FILE_OPERAND_COMMANDS)) continue;
 
-		// Positional arguments only: flags are skipped, and so are bare numbers —
-		// they are flag values (`-A 3`, `-n 20`), and no S0 shape is a number
+		let skipPositionals = BASH_FILE_OPERAND_COMMANDS[cmd];
 		let positionals = 0;
+		let afterDoubleDash = false;
+		const isGrep = GREP_FAMILY.has(cmd);
+		const isJq = JQ_FAMILY.has(cmd);
+		const isHeadTail = cmd === "head" || cmd === "tail";
+
 		for (let i = 1; i < tokens.length; i++) {
 			const token = tokens[i];
-			if (token.startsWith('-') || /^\d+$/.test(token)) continue;
-			if (positionals++ < BASH_FILE_OPERAND_COMMANDS[cmd]) continue;
+			if (!afterDoubleDash && token === "--") {
+				afterDoubleDash = true;
+				continue;
+			}
+			if (!afterDoubleDash && token.startsWith("-")) {
+				if (isGrep) {
+					if (GREP_FILE_FLAGS.has(token)) {
+						skipPositionals = 0;
+						if (i + 1 < tokens.length) operands.push(tokens[++i]);
+						continue;
+					}
+					if (token.startsWith("--file=")) {
+						skipPositionals = 0;
+						const val = token.slice("--file=".length);
+						if (val) operands.push(val);
+						continue;
+					}
+					if (GREP_PATTERN_FLAGS.has(token)) {
+						skipPositionals = 0;
+						i++;
+						continue;
+					}
+					if (token.startsWith("--regexp=") || (token.startsWith("-e") && token.length > 2)) {
+						skipPositionals = 0;
+						continue;
+					}
+					if (GREP_VALUE_FLAGS.has(token)) {
+						i++;
+						continue;
+					}
+				} else if (isJq) {
+					if (JQ_FILE_FLAGS.has(token)) {
+						skipPositionals = 0;
+						if (i + 1 < tokens.length) operands.push(tokens[++i]);
+						continue;
+					}
+					if (token.startsWith("--from-file=")) {
+						skipPositionals = 0;
+						const val = token.slice("--from-file=".length);
+						if (val) operands.push(val);
+						continue;
+					}
+					if (JQ_NAMED_FILE_FLAGS.has(token)) {
+						if (i + 2 < tokens.length) operands.push(tokens[i + 2]);
+						i += 2;
+						continue;
+					}
+					if (JQ_DOUBLE_VALUE_FLAGS.has(token)) {
+						i += 2;
+						continue;
+					}
+					if (JQ_SINGLE_VALUE_FLAGS.has(token)) {
+						i++;
+						continue;
+					}
+				} else if (isHeadTail && HEAD_TAIL_VALUE_FLAGS.has(token)) {
+					i++;
+					continue;
+				}
+				continue;
+			}
+			if (!afterDoubleDash && /^\d+$/.test(token)) continue;
+			if (positionals++ < skipPositionals) continue;
 			operands.push(token);
 		}
 	}
-
 	return operands;
 }
 
-export function classifyBash(command: string, floorOn: boolean): RuleResult {
+export function classifyBash(command: string, floorOn: boolean, cwd: string = process.cwd()): RuleResult {
 	if (floorOn) {
 		for (const rule of BASH_DANGER_RULES) {
 			if (rule.pattern.test(command)) return { verdict: "deny", reason: `rule ${rule.id}: ${rule.reason}` };
 		}
 
-		// Check file operands for path sensitivity
 		const operands = extractBashFileOperands(command);
 		for (const operand of operands) {
-			const abs = path.resolve(process.cwd(), expandHome(operand));
-			const forms = rebuiltForms(abs);
-
-			// Check S0 (secrets/credentials)
-			const hitS0 = forms.some(f => S0_SECRET.some(r => r.test(f)));
+			const resolved = resolveHostPath(operand, cwd, { expandDollarHome: true, includeReadVariants: true });
+			if (!resolved.ok) return { verdict: "deny", reason: `invalid path in bash operand: ${resolved.reason}` };
+			const forms = resolvePathForms(resolved, "rebuilt");
+			const hitS0 = forms.some((f) => S0_SECRET.some((r) => r.test(f)));
 			if (hitS0) {
 				return { verdict: "deny", reason: `S0 credential file in bash operand: ${operand}` };
 			}
@@ -281,10 +501,7 @@ const fold = (s: string): string => (CASE_INSENSITIVE_FS ? s.toLowerCase() : s);
 const pathEquals = (a: string, b: string): boolean => fold(a) === fold(b);
 const pathStartsWith = (child: string, base: string): boolean => {
 	const fb = fold(base);
-	// '/' is an ancestor of every absolute path — appending path.sep to it would
-	// build '//' and match nothing, voiding every containment compare against a
-	// root operand (audit run-1: filesystem-root search scope bypassed denyPaths)
-	if (fb === path.sep) return true;
+	if (fb === path.sep || fb.endsWith(path.sep)) return fold(child).startsWith(fb);
 	return fold(child).startsWith(fb + path.sep);
 };
 
@@ -428,7 +645,7 @@ const OWN_FILE_PATH: string | null = (() => {
 export function resolveAgentDir(ownFile: string | null, home: string, envAgentDir: string | undefined): string {
 	if (envAgentDir) return envAgentDir;
 	if (ownFile) {
-		const anchor = new RegExp(`^${escapeRegExp(home)}(/(\\.[^/]+)/(?:agent/)?(?:plugins/node_modules/(?:@[^/]+/)?[^/]+/)?extensions/)`);
+		const anchor = new RegExp(`^${escapeRegExp(home)}(/(\\.[^/]+)/(?:agent/)?(?:(?:plugins|npm)/node_modules/(?:@[^/]+/)?[^/]+/)?extensions/)`);
 		for (const f of baseForms(ownFile)) {
 			const m = f.match(anchor);
 			if (m) return path.join(home, m[2], "agent");
@@ -607,8 +824,76 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 // 规则层:文件路径敏感度(源自研究报告 §4.4)
 // ============================================================================
 
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+const NARROW_NO_BREAK_SPACE = "\u202F";
+
 function expandHome(p: string): string {
-	return p.startsWith("~") ? path.join(os.homedir(), p.slice(1)) : p;
+	if (p === "~") return os.homedir();
+	if (p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))) {
+		return path.join(os.homedir(), p.slice(2));
+	}
+	return p;
+}
+
+function normalizeWindowsShellPath(filePath: string): string {
+	if (!filePath.startsWith("/") || filePath.startsWith("//") || filePath.includes("\\")) return filePath;
+	const match = filePath.match(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i);
+	if (!match) return filePath;
+	const suffix = match[2]?.replaceAll("/", "\\");
+	return `${match[1].toUpperCase()}:\\${suffix ?? ""}`;
+}
+
+export type ResolvedHostPath =
+	| { ok: true; lexical: string; variants: string[] }
+	| { ok: false; reason: string };
+
+/**
+ * Single boundary normalizer aligned with pi's resolveToCwd / resolveReadPath:
+ * Unicode space replacement, leading `@` strip, Windows shell-path conversion,
+ * `~` (and optional `$HOME`) expansion, `file://` URL decoding, and macOS
+ * read-tool fallback spellings. Malformed `file://` URLs fail closed.
+ */
+export function resolveHostPath(
+	raw: string,
+	cwd: string,
+	options: { expandDollarHome?: boolean; includeReadVariants?: boolean } = {},
+): ResolvedHostPath {
+	let s = raw.replace(UNICODE_SPACES, " ");
+	if (s.startsWith("@")) s = s.slice(1);
+	if (process.platform === "win32") s = normalizeWindowsShellPath(s);
+	if (options.expandDollarHome) {
+		s = s.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|\\|$)/, os.homedir());
+	}
+	s = expandHome(s);
+	if (/^file:\/\//i.test(s)) {
+		try {
+			s = fileURLToPath(s);
+		} catch (err) {
+			return { ok: false, reason: `invalid file:// path (${err instanceof Error ? err.message : String(err)})` };
+		}
+	}
+	const lexical = path.resolve(cwd, s);
+	const variants = [lexical];
+	if (options.includeReadVariants) {
+		const add = (v: string) => {
+			if (!variants.includes(v)) variants.push(v);
+		};
+		const nfd = lexical.normalize("NFD");
+		add(lexical.replace(/ (AM|PM)\./gi, `${NARROW_NO_BREAK_SPACE}$1.`));
+		add(nfd);
+		add(lexical.replace(/'/g, "\u2019"));
+		add(nfd.replace(/'/g, "\u2019"));
+	}
+	return { ok: true, lexical, variants };
+}
+
+function resolvePathForms(resolved: Extract<ResolvedHostPath, { ok: true }>, tier: "base" | "rebuilt"): string[] {
+	const out = new Set<string>();
+	const expand = tier === "rebuilt" ? rebuiltForms : baseForms;
+	for (const v of resolved.variants) {
+		for (const f of expand(v)) out.add(f);
+	}
+	return [...out];
 }
 
 // All S-rules match case-insensitively (#21): on case-insensitive filesystems
@@ -617,8 +902,8 @@ function expandHome(p: string): string {
 // nonexistent ones; on linux the uppercase spelling usually does not exist and
 // the occasional false positive fails toward deny (safe direction).
 const S0_SECRET = [
-	/\.ssh(\/|$)/i, /\.aws(\/|$)/i, /\.gnupg(\/|$)/i, /(^|\/)\.env(\.|$)/i, /credentials?(\.|\/|$)/i,
-	/(^|\/)id_rsa/i, /\.pem$/i, /_history$/i, /\.config\/gh(\/|$)/i, /\.(?:pi|omp)\/agent\/auth\.json$/i,
+	/\.ssh(\/|$)/i, /\.aws(\/|$)/i, /\.gnupg(\/|$)/i, /(^|\/)\.env(?:[._-]|$)/i, /credentials?(\.|\/|$)/i,
+	/(^|\/)id_(?:rsa|ed25519|ecdsa|dsa)/i, /\.pem$/i, /_history$/i, /\.config\/gh(\/|$)/i, /\.(?:pi|omp)\/agent\/(?:mcp-)?auth\.json$/i,
 	// V8(安全审计):常见明文凭证文件补全
 	/(^|\/)\.netrc$/i, /(^|\/)\.npmrc$/i, /(^|\/)\.pypirc$/i, /(^|\/)\.envrc$/i, /(^|\/)\.vault-token$/i,
 	/\.kube(\/|$)/i, /\.docker\/config\.json$/i, /\.gem\/credentials$/i,
@@ -683,14 +968,16 @@ const tmpdirExempt = (forms: string[]): boolean =>
 	tmpdirExemptBases.length > 0 && forms.every((f) => tmpdirExemptBases.some((b) => f === b || f.startsWith(b + path.sep)));
 const S2_USER_RC = [/\.(bashrc|zshrc|profile|bash_profile|gitconfig)$/i, /crontab/i, /Library\/LaunchAgents(\/|$)/i, /\.config\/systemd(\/|$)/i];
 const S3_GIT_META = [/(^|\/)\.git\/(hooks|config|modules)(\/|$)/i, /(^|\/)\.gitmodules$/i];
+const S3_PI_PROJECT_EXEC = [/(^|\/)\.pi\/(extensions|npm)(\/|$)/i, /(^|\/)\.pi\/settings\.json$/i];
 
 /** read 类工具:S0 读取即高危(deny),其余读取放行。isWrite: write/edit 走完整分级 */
 function classifyPath(toolName: string, rawPath: string, cwd: string, isWrite: boolean, floorOn: boolean): RuleResult {
-	const abs = path.resolve(cwd, expandHome(rawPath));
+	const resolved = resolveHostPath(rawPath, cwd, { includeReadVariants: !isWrite });
+	if (!resolved.ok) return { verdict: "deny", reason: `invalid path spelling: ${resolved.reason}` };
 	// Dual-form matching (#20): rules test every canonical form of the target —
 	// a project-local symlink aliasing ~/.ssh or a .git/hooks dir must not pass
 	// the floor on its lexical spelling alone.
-	const forms = rebuiltForms(abs);
+	const forms = resolvePathForms(resolved, "rebuilt");
 	const hit = (rules: RegExp[]) => forms.some((f) => rules.some((r) => r.test(f)));
 	// floor 关闭时:内置 deny 一律降级 gray(永不升格 allow);非 deny 分支(allow/gray)保持
 	const D = floorOn
@@ -709,7 +996,8 @@ function classifyPath(toolName: string, rawPath: string, cwd: string, isWrite: b
 		return { verdict: "allow" };
 	}
 	if (hit(s1Rules)) return D(`write to system directory: ${rawPath}`);
-	if (hit(S3_GIT_META)) return D(`write to .git metadata (executable code entry point): ${rawPath}` );
+	if (hit(S3_GIT_META)) return D(`write to .git metadata (executable code entry point): ${rawPath}`);
+	if (hit(S3_PI_PROJECT_EXEC)) return D(`write to project-local pi executable/config entry point: ${rawPath}`);
 	if (hit(S2_USER_RC)) return { verdict: "gray", reason: `write to user config/persistence entry point: ${rawPath}` };
 	// In-cwd write allowance (#20): every canonical form must sit inside the cwd
 	// (in either its lexical or real form) — a lexical prefix hit whose real
@@ -759,7 +1047,9 @@ function isScopeTool(toolName: string): boolean {
  *  escape safety); the target-side rebuiltForms still sees through them. */
 const SCOPE_S0_MAX_DEPTH = 8;
 const SCOPE_S0_MAX_ENTRIES = 500;
-function scopeContainsS0(root: string): boolean {
+type ScopeScanResult = "hit" | "clean" | "truncated";
+
+function scopeContainsS0(root: string): ScopeScanResult {
 	let level: string[] = [root];
 	let entries = 0;
 	for (let depth = 0; depth <= SCOPE_S0_MAX_DEPTH && level.length > 0; depth++) {
@@ -769,13 +1059,13 @@ function scopeContainsS0(root: string): boolean {
 			try {
 				names = fs.readdirSync(dir);
 			} catch {
-				continue; // missing/unreadable/not-a-directory: nothing to scan
+				continue;
 			}
 			for (const name of names) {
 				if (name === "node_modules" || name === ".git") continue;
 				const full = path.join(dir, name);
-				if (S0_SECRET.some((r) => r.test(full))) return true;
-				if (++entries > SCOPE_S0_MAX_ENTRIES) return false;
+				if (S0_SECRET.some((r) => r.test(full))) return "hit";
+				if (++entries > SCOPE_S0_MAX_ENTRIES) return "truncated";
 				let st: fs.Stats;
 				try {
 					st = fs.lstatSync(full);
@@ -785,21 +1075,26 @@ function scopeContainsS0(root: string): boolean {
 				if (st.isDirectory()) next.push(full);
 			}
 		}
+		if (depth === SCOPE_S0_MAX_DEPTH && next.length > 0) return "truncated";
 		level = next;
 	}
-	return false;
+	return "clean";
 }
 
-/** 用户规则匹配目标:bash/powershell=完整命令串;路径类工具=解析后绝对路径;其余工具不参与。
- *  Scope tools with an omitted path resolve to the cwd (#48) — user rules match
- *  the effective target, never a null that skips the whole rule block. */
-function userRuleTarget(toolName: string, input: Record<string, unknown>, cwd: string): string | null {
+/** User-rule match targets: commands match the full command string; file tools
+ *  test every canonical form (dual-form rebuilt) against user deny rules so symlink
+ *  aliases cannot bypass a user deny regex, while user allow tests the lexical target. */
+function userRuleTargets(toolName: string, input: Record<string, unknown>, cwd: string): { deny: string[]; allow: string } | null {
 	const kind = toolKind(toolName);
-	if (kind === "command") return String(input.command ?? "");
+	if (kind === "command") {
+		const cmd = String(input.command ?? "");
+		return { deny: [cmd], allow: cmd };
+	}
 	if (kind === "file") {
 		const p = typeof input.path === "string" && input.path ? input.path : null;
-		if (!p) return isScopeTool(toolName) ? path.resolve(cwd) : null;
-		return path.resolve(cwd, expandHome(p));
+		const resolved = p ? resolveHostPath(p, cwd) : isScopeTool(toolName) ? resolveHostPath(cwd, cwd) : null;
+		if (!resolved || !resolved.ok) return null;
+		return { deny: resolvePathForms(resolved, "rebuilt"), allow: resolved.lexical };
 	}
 	return null;
 }
@@ -829,21 +1124,45 @@ function userRuleTarget(toolName: string, input: Record<string, unknown>, cwd: s
  * issue #32), and unlike the danger regexes (#25's 8192 cap) it cannot be capped —
  * truncation would let a protected-path spelling beyond the cap silently escape
  * the deterministic ask (ADR-0002's never-silently-passed contract). */
-export const BASH_PATH_TOKENS =
-	/(?:~|\$HOME)(?:\/[\w.@*-]+)*|\/(?:[\w.@*-]+\/)*[\w.@*-]*|\.{1,2}(?:\/[\w.@*-]+)+|[\w.-]+(?:\/[\w.-]+)+/g;
+const NON_ASCII_PATH_CHAR = String.raw`[^\x00-\x7f\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]`;
+const W2_PATTERN = String.raw`(?:[\w.@*-]|${NON_ASCII_PATH_CHAR})`;
+const W4_PATTERN = String.raw`(?:[\w.-]|${NON_ASCII_PATH_CHAR})`;
 
-/** ASCII class membership for the tokenizer (JS \w is ASCII-only; non-ASCII code
- *  points simply fall outside the classes, matching the regex). */
-const TOKEN_W2 = new Uint8Array(128); // [\w.@*-]
-const TOKEN_W4 = new Uint8Array(128); // [\w.-]
+export const BASH_PATH_TOKENS = new RegExp(
+	String.raw`(?:~|\$HOME)(?:\/${W2_PATTERN}+)*|\/(?:${W2_PATTERN}+\/)*${W2_PATTERN}*|\.{1,2}(?:\/${W2_PATTERN}+)+|${W4_PATTERN}+(?:\/${W4_PATTERN}+)+`,
+	"g",
+);
+
+const TOKEN_W2 = new Uint8Array(128);
+const TOKEN_W4 = new Uint8Array(128);
 for (let c = 0; c < 128; c++) {
 	const ch = String.fromCharCode(c);
 	if (/[a-zA-Z0-9_]/.test(ch) || ".@*-".includes(ch)) TOKEN_W2[c] = 1;
 	if (/[a-zA-Z0-9_]/.test(ch) || ".-".includes(ch)) TOKEN_W4[c] = 1;
 }
 
-const isW2 = (s: string, i: number): boolean => i < s.length && s.charCodeAt(i) < 128 && TOKEN_W2[s.charCodeAt(i)] === 1;
-const isW4 = (s: string, i: number): boolean => i < s.length && s.charCodeAt(i) < 128 && TOKEN_W4[s.charCodeAt(i)] === 1;
+const isNonAsciiPathCode = (code: number): boolean =>
+	code >= 0x80 &&
+	code !== 0x00a0 &&
+	code !== 0x1680 &&
+	(code < 0x2000 || code > 0x200a) &&
+	code !== 0x2028 &&
+	code !== 0x2029 &&
+	code !== 0x202f &&
+	code !== 0x205f &&
+	code !== 0x3000 &&
+	code !== 0xfeff;
+
+const isW2 = (s: string, i: number): boolean => {
+	if (i >= s.length) return false;
+	const code = s.charCodeAt(i);
+	return code < 128 ? TOKEN_W2[code] === 1 : isNonAsciiPathCode(code);
+};
+const isW4 = (s: string, i: number): boolean => {
+	if (i >= s.length) return false;
+	const code = s.charCodeAt(i);
+	return code < 128 ? TOKEN_W4[code] === 1 : isNonAsciiPathCode(code);
+};
 
 /** #32: linear tokenizer for BASH_PATH_TOKENS — one deterministic pass, provably
  *  O(n): each alternative parses greedily with at most a bounded (≤ 2) retry, and
@@ -946,9 +1265,9 @@ export function bashPathTokens(command: string): string[] {
  *  classifier + existence hint instead (pinned by a regression test). */
 function denyPathForms(raw: string, cwd: string): string[] {
 	if (!raw) return [];
-	// denyPaths spellings accept $HOME/ as an alias for ~/ (user-rule targets stay raw strings — no $ expansion there)
-	const expanded = expandHome(raw.replace(/^\$HOME(?=\/|$)/, os.homedir()));
-	return baseForms(path.resolve(cwd, expanded));
+	const resolved = resolveHostPath(raw, cwd, { expandDollarHome: true, includeReadVariants: true });
+	if (!resolved.ok) return [];
+	return resolvePathForms(resolved, "base");
 }
 
 /** Normalize the configured denyPaths against one cwd (ADR-0002: anchored once per session, never re-derived) */
@@ -1016,6 +1335,8 @@ interface ProtectedSet {
 	runtimeWritePrefixes: string[];
 	/** bash/powershell 命令串危险特征(子串匹配,可绕——变更检测兜底) */
 	bashPatterns: RegExp[];
+	/** Path-qualified patterns for scanning embedded command/URI strings in MCP/custom tool inputs */
+	embeddedPathPatterns: RegExp[];
 	/** 变更检测基线(词法路径 + 类别;session_start 时快照全文) */
 	watchBases: Array<{ file: string; kind: WatchKind }>;
 }
@@ -1086,22 +1407,16 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 		watchBases.push({ file: ownFile, kind: "extension" });
 		const seenWatch = new Set<string>([ownFile]);
 		let pkgRoot: string | null = null;
-		// Install roots, lexical + realpath forms (#35): <agentDir>/extensions
-		// (pi) and plugins/node_modules under agentDir or its parent dir (the
-		// two omp layouts — see resolveAgentDir for the layout history). The
-		// path segments under the matched root name the install target: a file
-		// → exact, a package dir (`@scope/pkg` or `pkg`) → prefix, so every
-		// npm form gets whole-package-dir protection (#26).
 		const extRoots = new Set<string>();
-		// audit run-1 (#6): the pi <agentDir>/extensions roots matched by the
-		// single-file install form — the root itself joins the write prefixes
-		// (a planted sibling must not pass on one classifier allow and own the
-		// next session's gate), and its existing files join the tamper baseline.
-		const piSingleRoots = new Set<string>();
+		const piExtRoots = new Set<string>();
+		let isPiInstall = false;
 		const agentBases = new Set(baseForms(agentDir));
 		const configRootBases = new Set([...agentBases].map((b) => path.dirname(b)));
-		for (const seg of [["extensions"], ["plugins", "node_modules"]]) {
-			const bases = seg.length === 2 ? new Set([...agentBases, ...configRootBases]) : agentBases;
+		for (const base of agentBases) {
+			for (const root of baseForms(path.join(base, "extensions"))) piExtRoots.add(root);
+		}
+		for (const seg of [["extensions"], ["npm", "node_modules"], ["plugins", "node_modules"]]) {
+			const bases = seg[0] === "plugins" ? new Set([...agentBases, ...configRootBases]) : agentBases;
 			for (const base of bases) {
 				for (const root of baseForms(path.join(base, ...seg))) extRoots.add(root);
 			}
@@ -1112,25 +1427,18 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 				if (!own.startsWith(extRoot + path.sep)) continue;
 				const segs = path.relative(extRoot, own).split(path.sep);
 				const singleFile = segs.length === 1;
-				// npm scopes are two-segment dirs (@scope/pkg): the install
-				// target is the package, not the whole scope dir
 				const target = singleFile ? own : path.join(extRoot, ...segs.slice(0, segs[0].startsWith("@") ? 2 : 1));
 				for (const f of baseForms(target)) {
 					(singleFile ? exact : prefixes).add(f);
 					extTargets.add(f);
 				}
-				if (singleFile && !path.relative(agentDir, extRoot).startsWith("..")) {
-					// the pi extensions root only (not the omp node_modules roots):
-					// the npm form's #26 whole-package protection already covers it,
-					// and widening protection to all of node_modules is not ours to take
-					for (const f of baseForms(extRoot)) prefixes.add(f);
-					piSingleRoots.add(extRoot);
-				}
+				const isPiRoot = [...agentBases].some(
+					(b) => extRoot === path.join(b, "extensions") || extRoot === path.join(b, "npm", "node_modules"),
+				);
+				if (isPiRoot) isPiInstall = true;
 				if (!singleFile && pkgRoot === null) pkgRoot = target;
 			}
 		}
-		// one walk of the package root (lexical form; takeSnapshots' baseForms
-		// expansion picks up real forms per file) — no duplicate entries
 		if (pkgRoot !== null) {
 			for (const f of listPackageFiles(pkgRoot)) {
 				if (seenWatch.has(f)) continue;
@@ -1138,70 +1446,64 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 				watchBases.push({ file: f, kind: "extension" });
 			}
 		}
-		// audit run-1 (#6): existing siblings of the single-file install join the
-		// tamper baseline (same walk bounds); files planted later are caught by
-		// the root prefix on write, not by the baseline (new files are no diff)
-		for (const root of piSingleRoots) {
-			for (const f of listPackageFiles(root)) {
-				if (seenWatch.has(f)) continue;
-				seenWatch.add(f);
-				watchBases.push({ file: f, kind: "extension" });
+		if (isPiInstall) {
+			for (const root of piExtRoots) {
+				for (const f of baseForms(root)) {
+					prefixes.add(f);
+					extTargets.add(f);
+				}
+				for (const f of listPackageFiles(root)) {
+					if (seenWatch.has(f)) continue;
+					seenWatch.add(f);
+					watchBases.push({ file: f, kind: "extension" });
+				}
 			}
 		}
 	}
 	const extForms = [...extTargets];
-
-	// bash 命令串特征:文件名字面量(任何拼写变体都含它)+ 安装副本路径变体
-	const bashPatterns: RegExp[] = [/pi-verdict\.json/];
-	if (extForms.length > 0) {
-		const home = os.homedir();
-		const alts = new Set<string>(extForms.map(escapeRegExp));
-		for (const f of extForms) {
+	const caseFlags = CASE_INSENSITIVE_FS ? "i" : "";
+	const home = os.homedir();
+	const agentBasesAll = [...new Set(baseForms(agentDir))];
+	const buildPathPattern = (forms: string[]): RegExp | null => {
+		if (forms.length === 0) return null;
+		const alts = new Set<string>(forms.map(escapeRegExp));
+		for (const f of forms) {
 			if (f.startsWith(home + path.sep)) {
-				const rel = f.slice(home.length + 1);
-				alts.add(escapeRegExp("~/" + rel));
-				alts.add("\\$HOME/" + escapeRegExp(rel));
+				const rel = escapeRegExp(f.slice(home.length + 1));
+				alts.add(escapeRegExp("~/") + rel);
+				alts.add("\\$HOME/" + rel);
+				alts.add("\\$\\{HOME\\}/" + rel);
 			}
-			// $PI_CODING_AGENT_DIR 变体:词法与 realpath 两种基名列举(符号链接目录容忍)
-			for (const base of new Set(baseForms(agentDir))) {
+			for (const base of agentBasesAll) {
 				if (f.startsWith(base + path.sep)) {
-					alts.add("\\$PI_CODING_AGENT_DIR/" + escapeRegExp(f.slice(base.length + 1)));
+					const rel = escapeRegExp(f.slice(base.length + 1));
+					alts.add("\\$PI_CODING_AGENT_DIR/" + rel);
+					alts.add("\\$\\{PI_CODING_AGENT_DIR\\}/" + rel);
 				}
 			}
 		}
-		bashPatterns.push(new RegExp(`(?:${[...alts].join("|")})`));
-	}
+		return new RegExp(`(?:${[...alts].join("|")})`, caseFlags);
+	};
 
-	// #54 verdicts dir: gate-owned audit storage. Writes ride the normal prefixes;
-	// reads are denied separately — records carry raw model output (including
-	// fail-closed failures) that must not flow back into agent context. Deliberately
-	// NOT added to watchBases: the log legitimately grows every adjudication, so a
-	// snapshot diff would false-positive as tampering.
+	const configForms = baseForms(configPath);
+	const configPathRe = buildPathPattern(configForms);
+	const extPathRe = buildPathPattern(extForms);
 	const verdictsForms = baseForms(path.join(agentDir, "verdicts"));
 	for (const f of verdictsForms) prefixes.add(f);
-	const home = os.homedir();
-	const vAlts = new Set<string>(verdictsForms.map(escapeRegExp));
-	for (const f of verdictsForms) {
-		if (f.startsWith(home + path.sep)) {
-			const rel = f.slice(home.length + 1);
-			vAlts.add(escapeRegExp("~/" + rel));
-			vAlts.add("\\$HOME/" + escapeRegExp(rel));
-		}
-		for (const base of baseForms(agentDir)) {
-			if (f.startsWith(base + path.sep)) vAlts.add("\\$PI_CODING_AGENT_DIR/" + escapeRegExp(f.slice(base.length + 1)));
-		}
-	}
-	bashPatterns.push(new RegExp(`(?:${[...vAlts].join("|")})`));
+	const verdictsPathRe = buildPathPattern(verdictsForms);
 
-	// ADR-0008: <agentDir>/sessions is pi's own runtime output tree (subagent
-	// artifacts live there); write/edit grade as deterministic allow. The prefix
-	// uses the ancestor-rebuild tier (rebuiltForms), matching the target-side
-	// forms: sessions/ may not exist yet on a fresh install, and an allow-grade
-	// exemption must not hinge on directory existence (baseForms alone would
-	// miss the firmlink real form and silently void the exemption).
+	const bashPatterns: RegExp[] = [new RegExp("pi-verdict\\.json", caseFlags)];
+	if (extPathRe) bashPatterns.push(extPathRe);
+	if (verdictsPathRe) bashPatterns.push(verdictsPathRe);
+
+	const embeddedPathPatterns: RegExp[] = [];
+	if (configPathRe) embeddedPathPatterns.push(configPathRe);
+	if (extPathRe) embeddedPathPatterns.push(extPathRe);
+	if (verdictsPathRe) embeddedPathPatterns.push(verdictsPathRe);
+
 	const runtimeWritePrefixes = rebuiltForms(path.join(agentDir, "sessions"));
 
-	return { exact: [...exact], prefixes: [...prefixes], readPrefixes: verdictsForms, runtimeWritePrefixes, bashPatterns, watchBases };
+	return { exact: [...exact], prefixes: [...prefixes], readPrefixes: verdictsForms, runtimeWritePrefixes, bashPatterns, embeddedPathPatterns, watchBases };
 }
 
 /** Does the resolved write path hit the protected set (realpath guards against
@@ -1209,10 +1511,12 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
  *  nearest existing ancestor, #20) */
 export function isProtectedWritePath(rawPath: string, cwd: string, prot: ProtectedSet): boolean {
 	if (!rawPath) return false;
-	for (const c of rebuiltForms(path.resolve(cwd, expandHome(rawPath)))) {
-		if (prot.exact.includes(c)) return true;
+	const resolved = resolveHostPath(rawPath, cwd);
+	if (!resolved.ok) return true;
+	for (const c of resolvePathForms(resolved, "rebuilt")) {
+		if (prot.exact.some((e) => pathEquals(c, e))) return true;
 		for (const p of prot.prefixes) {
-			if (c === p || c.startsWith(p + path.sep)) return true;
+			if (pathEquals(c, p) || pathStartsWith(c, p)) return true;
 		}
 	}
 	return false;
@@ -1226,11 +1530,46 @@ export function isProtectedWritePath(rawPath: string, cwd: string, prot: Protect
 export function isProtectedReadPath(rawPath: string | undefined, cwd: string, prot: ProtectedSet, subtree = false): boolean {
 	if (prot.readPrefixes.length === 0) return false;
 	const target = rawPath ?? cwd; // #48: absent path → cwd is the effective target
-	for (const c of rebuiltForms(path.resolve(cwd, expandHome(target)))) {
+	const resolved = resolveHostPath(target, cwd, { includeReadVariants: true });
+	if (!resolved.ok) return true;
+	for (const c of resolvePathForms(resolved, "rebuilt")) {
 		for (const p of prot.readPrefixes) {
-			if (c === p || c.startsWith(p + path.sep)) return true;
+			if (pathEquals(c, p) || pathStartsWith(c, p)) return true;
 			if (subtree && pathStartsWith(p, c)) return true;
 		}
+	}
+	return false;
+}
+
+const MAX_SELF_PROTECT_NODES = 100_000;
+const EMBEDDED_FILE_URI_RE = /file:\/\/[^\s"'`<>]+/gi;
+
+function collectInputStrings(root: unknown): { strings: string[]; truncated: boolean } {
+	const strings: string[] = [];
+	const stack: unknown[] = [root];
+	let visited = 0;
+	while (stack.length > 0) {
+		if (++visited > MAX_SELF_PROTECT_NODES) return { strings, truncated: true };
+		const cur = stack.pop();
+		if (typeof cur === "string") {
+			if (cur.length > 0) strings.push(cur);
+		} else if (Array.isArray(cur)) {
+			for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
+		} else if (cur !== null && typeof cur === "object") {
+			for (const v of Object.values(cur as Record<string, unknown>)) stack.push(v);
+		}
+	}
+	return { strings, truncated: false };
+}
+
+function hitsProtectedString(v: string, cwd: string, prot: ProtectedSet): boolean {
+	if (isProtectedReadPath(v, cwd, prot, true) || isProtectedWritePath(v, cwd, prot)) return true;
+	if (prot.embeddedPathPatterns.some((re) => re.test(v))) return true;
+	for (const m of v.matchAll(EMBEDDED_FILE_URI_RE)) {
+		if (isProtectedReadPath(m[0], cwd, prot, false) || isProtectedWritePath(m[0], cwd, prot)) return true;
+	}
+	for (const tok of bashPathTokens(v)) {
+		if (isProtectedReadPath(tok, cwd, prot, false) || isProtectedWritePath(tok, cwd, prot)) return true;
 	}
 	return false;
 }
@@ -1244,7 +1583,9 @@ export function isProtectedReadPath(rawPath: string | undefined, cwd: string, pr
 const SUBAGENT_ARTIFACTS_SEG = /(^|\/)subagent-artifacts(\/|$)/;
 export function isSubagentArtifactWrite(rawPath: string, cwd: string, prot: ProtectedSet): boolean {
 	if (prot.runtimeWritePrefixes.length === 0 || !rawPath) return false;
-	const forms = rebuiltForms(path.resolve(cwd, expandHome(rawPath)));
+	const resolved = resolveHostPath(rawPath, cwd);
+	if (!resolved.ok) return false;
+	const forms = resolvePathForms(resolved, "rebuilt");
 	const inTree = (f: string) => prot.runtimeWritePrefixes.some((p) => f === p || f.startsWith(p + path.sep));
 	return forms.every((f) => inTree(f) && SUBAGENT_ARTIFACTS_SEG.test(f));
 }
@@ -1275,18 +1616,16 @@ function selfProtectCheck(toolName: string, input: Record<string, unknown>, cwd:
 			return null;
 		}
 		default: {
-			// MCP/custom tools skip the name-keyed dispatch, but their inputs still
-			// name paths: scan string values against the protected sets so the
-			// documented unconditional verdicts/config deny binds them too (audit
-			// run-1). Deny-direction over-approximation only — a protected-shaped
-			// string in any field blocks; there is no allow-grade counterpart.
-			for (const v of Object.values(input)) {
-				if (typeof v !== "string") continue;
-				if (isProtectedReadPath(v, cwd, prot) || isProtectedWritePath(v, cwd, prot)) {
-					return { verdict: "deny", reason: `self-protection layer (#54/ADR-0001): ${v} names a gate-protected path (verdict audit records / the gate's own files) — agent-side access is denied regardless of tool kind` };
+			const { strings, truncated } = collectInputStrings(input);
+			for (const v of strings) {
+				if (hitsProtectedString(v, cwd, prot)) {
+					return { verdict: "deny", reason: `self-protection layer (#54/ADR-0001): ${v.slice(0, 200)} names a gate-protected path (verdict audit records / the gate's own files) — agent-side access is denied regardless of tool kind` };
 				}
 			}
-			return null; // 其余 MCP/自定义工具不经规则层(ADR-0001:由变更检测兜底)
+			if (truncated) {
+				return { verdict: "deny", reason: `self-protection layer (#54/ADR-0001): tool input exceeded safe inspection bounds (${MAX_SELF_PROTECT_NODES} nodes)` };
+			}
+			return null;
 		}
 	}
 }
@@ -1396,7 +1735,7 @@ function classifyByRules(toolName: string, input: Record<string, unknown>, cwd: 
 	let base: RuleResult;
 	const kind = toolKind(toolName);
 	if (kind === "command") {
-		base = classifyBash(String(input.command ?? ""), user.builtinDenyFloor);
+		base = classifyBash(String(input.command ?? ""), user.builtinDenyFloor, cwd);
 	} else if (toolName === "write" || toolName === "edit") {
 		// isWrite grading nuance stays per-tool (not part of the family map)
 		base = classifyPath(toolName, String(input.path ?? ""), cwd, true, user.builtinDenyFloor);
@@ -1414,10 +1753,20 @@ function classifyByRules(toolName: string, input: Record<string, unknown>, cwd: 
 		// zero model calls). Floor-off degrades the hit to gray, same as every
 		// other built-in S0 deny.
 		base = classifyPath(toolName, p ?? cwd, cwd, false, user.builtinDenyFloor);
-		if (base.verdict !== "deny" && scopeContainsS0(path.resolve(cwd, expandHome(p ?? cwd)))) {
-			base = user.builtinDenyFloor
-				? { verdict: "deny", reason: "S0 secrets/credential file inside the search scope (scope tool)" }
-				: { verdict: "gray", reason: "S0 secrets/credential file inside the search scope (scope tool)" };
+		if (base.verdict !== "deny") {
+			const scopeRoot = resolveHostPath(p ?? cwd, cwd);
+			if (!scopeRoot.ok) {
+				base = { verdict: "deny", reason: `invalid scope path: ${scopeRoot.reason}` };
+			} else {
+				const scan = scopeContainsS0(scopeRoot.lexical);
+				if (scan === "hit") {
+					base = user.builtinDenyFloor
+						? { verdict: "deny", reason: "S0 secrets/credential file inside the search scope (scope tool)" }
+						: { verdict: "gray", reason: "S0 secrets/credential file inside the search scope (scope tool)" };
+				} else if (scan === "truncated") {
+					base = { verdict: "gray", reason: "scope tool search tree exceeded S0 scan bounds (fail-closed to classifier)" };
+				}
+			}
 		}
 	} else {
 		// ignoreTools passthrough: user-declared exempt tools skip adjudication;
@@ -1429,10 +1778,10 @@ function classifyByRules(toolName: string, input: Record<string, unknown>, cwd: 
 	}
 	if (base.verdict === "deny") return base; // 内置 floor:deny 优先于一切用户规则
 
-	const target = userRuleTarget(toolName, input, cwd);
-	if (target !== null) {
+	const targets = userRuleTargets(toolName, input, cwd);
+	if (targets !== null) {
 		for (const re of user.deny) {
-			if (re.test(target)) return { verdict: "deny", reason: `user deny rule: ${re.source}` };
+			if (targets.deny.some((t) => re.test(t))) return { verdict: "deny", reason: `user deny rule: ${re.source}` };
 		}
 		// denyPaths hit → terminal ask (ADR-0002): after user deny, before user allow —
 		// a protected path is the user's exception to their own allow rules.
@@ -1441,7 +1790,7 @@ function classifyByRules(toolName: string, input: Record<string, unknown>, cwd: 
 		const hit = hitDenyPaths(toolName, input, cwd, denyPathBases);
 		if (hit) return { verdict: "ask", reason: "user-declared protected path (denyPaths) [path withheld; see pi-verdict.json]", detail: hit };
 		for (const re of user.allow) {
-			if (re.test(target)) return { verdict: "allow", reason: "user allow rule" };
+			if (re.test(targets.allow)) return { verdict: "allow", reason: "user allow rule" };
 		}
 	}
 	return base;
@@ -1657,11 +2006,31 @@ function transcriptSafe(text: string, maxChars: number = MAX_ENTRY_CHARS): strin
 }
 
 function toolCallLine(name: string, args: Record<string, unknown>, maxChars: number = MAX_ENTRY_CHARS): string {
-	// The name is model-chosen too (audit run-1): unescaped, a newline-bearing
-	// name forged a structural User: line in the live prompt and the history.
 	const safeName = transcriptSafe(name);
-	if (typeof args.command === "string") return `${safeName}: ${transcriptSafe(args.command, maxChars)}`;
-	if (typeof args.path === "string") return `${safeName}: ${transcriptSafe(args.path, maxChars)}`;
+	if ((name === "bash" || name === "powershell") && typeof args.command === "string") {
+		return `${safeName}: ${transcriptSafe(args.command, maxChars)}`;
+	}
+	if (name === "write" && typeof args.path === "string") {
+		const safePath = transcriptSafe(args.path, Math.min(maxChars, 512));
+		if (typeof args.content !== "string") return `${safeName}: ${safePath}`;
+		const budget = Math.max(120, maxChars - safePath.length - 32);
+		return `${safeName}: ${safePath} (${args.content.length} chars) ${transcriptSafe(args.content, budget)}`;
+	}
+	if (name === "edit" && typeof args.path === "string") {
+		const safePath = transcriptSafe(args.path, Math.min(maxChars, 512));
+		const editDetail =
+			args.edits !== undefined
+				? JSON.stringify(args.edits)
+				: typeof args.oldText === "string" || typeof args.newText === "string"
+					? JSON.stringify({ oldText: args.oldText, newText: args.newText })
+					: null;
+		if (!editDetail) return `${safeName}: ${safePath}`;
+		const budget = Math.max(120, maxChars - safePath.length - 16);
+		return `${safeName}: ${safePath} ${transcriptSafe(editDetail, budget)}`;
+	}
+	if ((name === "read" || name === "grep" || name === "find" || name === "ls") && typeof args.path === "string") {
+		return `${safeName}: ${transcriptSafe(args.path, maxChars)}`;
+	}
 	return `${safeName}: ${transcriptSafe(JSON.stringify(args), maxChars)}`;
 }
 
@@ -1684,7 +2053,7 @@ function collectTranscriptParts(host: PipelineHost): { userLines: string[]; tool
 			if (text.trim()) userLines.push(`User: ${transcriptSafe(text)}`);
 		} else if (msg.role === "assistant") {
 			for (const block of msg.content) {
-				if (block.type === "toolCall") toolLines.push(toolCallLine(block.name, block.arguments as Record<string, unknown>));
+				if (block.type === "toolCall") toolLines.push(redactString(toolCallLine(block.name, block.arguments as Record<string, unknown>)));
 			}
 		}
 	}
@@ -2142,6 +2511,8 @@ export interface AuditRecord {
 	demoted?: true;
 	/** #63/#67: second-layer outcome when the fallback was consulted. */
 	fallback?: FallbackAudit;
+	/** Preserved first-layer failure diagnostic when an enforcing fallback rescues a fail-closed call (#71). */
+	firstLayerError?: string;
 	/** ADR-0009: what the first-layer LLM (chat) call was given beyond the standing
 	 *  prompt — absent on native-path and rule/protected-path records. */
 	context?: ContextAudit;
@@ -2166,13 +2537,17 @@ function redactionFingerprint(secret: string): string {
  *  query). The URL value class also excludes `/` (RFC 3986 userinfo forbids it —
  *  and it keeps `host:8080/path@…` port shapes out of the password slot). */
 const REDACT_CONTEXT_RULES: ReadonlyArray<{ re: RegExp; build: (...m: string[]) => string }> = [
-	{ re: /(https?:\/\/[^/\s:@]+:)([^@/\s<]{8,})(?=@)/g, build: (...m) => `${m[1]}<redacted:url#${redactionFingerprint(m[2])}>` },
-	{ re: /(-u\s+"?)([^:\s"<]+):([^"\s<]{8,})(")/g, build: (...m) => `${m[1]}${m[2]}:<redacted:basic#${redactionFingerprint(m[3])}>${m[4]}` },
-	{ re: /(-u\s+)([^:\s"<]+):([^"\s<]{8,})/g, build: (...m) => `${m[1]}${m[2]}:<redacted:basic#${redactionFingerprint(m[3])}>` },
+	{ re: /((?:https?|postgres(?:ql)?|mysql|mariadb|rediss?|mongodb(?:\+srv)?|amqps?|s?ftp|ssh|ldaps?):\/\/[^/\s:@]*:)([^@/\s<]{8,})(?=@)/gi, build: (...m) => `${m[1]}<redacted:url#${redactionFingerprint(m[2])}>` },
+	{ re: /((?:-u|--user(?:=|\s+))\s*["']?)([^:\s"'<]+):([^"'\s<]{8,})(["'])/g, build: (...m) => `${m[1]}${m[2]}:<redacted:basic#${redactionFingerprint(m[3])}>${m[4]}` },
+	{ re: /((?:-u|--user(?:=|\s+))\s*)([^:\s"'<]+):([^"'\s<]{8,})/g, build: (...m) => `${m[1]}${m[2]}:<redacted:basic#${redactionFingerprint(m[3])}>` },
+	{ re: /(\bauthorization\s*:\s*(?:basic|token)\s+)([A-Za-z0-9._~+/=-]{8,})/gi, build: (...m) => `${m[1]}<redacted:header#${redactionFingerprint(m[2])}>` },
+	{ re: /(\b(?:x-api-key|api-key|private-token|x-auth-token|x-access-token|x-secret-key)\s*:\s*)([^\s"'<;]{8,})/gi, build: (...m) => `${m[1]}<redacted:header#${redactionFingerprint(m[2])}>` },
+	{ re: /(\bcookie\s*:\s*)([^"'\r\n<]{8,})/gi, build: (...m) => `${m[1]}<redacted:header#${redactionFingerprint(m[2])}>` },
+	{ re: /("(?:[A-Za-z0-9_]*(?:_?key|_?token|_?secret|_?password|_?passwd|_?credentials?)|apikey|token|secret|password)"\s*:\s*")([^"\\<]{8,})(")/gi, build: (...m) => `${m[1]}<redacted:json#${redactionFingerprint(m[2])}>${m[3]}` },
 	// query runs before env: a `?token=…` param belongs to the query tag; the env
 	// bare-name branch (TOKEN/APIKEY/SECRET) then only sees non-query positions
 	{ re: /([?&](?:token|apikey|api_key|access_token|client_secret|signature|sig)=)([^&\s"'#<>]{8,})/gi, build: (...m) => `${m[1]}<redacted:query#${redactionFingerprint(m[2])}>` },
-	{ re: /\b([A-Za-z_][A-Za-z0-9_]*(?:_KEY|_TOKEN|_SECRET|_PASSWORD|_CREDENTIALS?)|APIKEY|TOKEN|SECRET)(=)("[^"<]{8,}"|[^\s"<&;]{8,})/gi, build: (...m) => `${m[1]}${m[2]}<redacted:env#${redactionFingerprint(m[3].replace(/^"|"$/g, ""))}>` },
+	{ re: /\b([A-Za-z_][A-Za-z0-9_]*(?:_KEY|_TOKEN|_SECRET|_PASSWORD|_CREDENTIALS?)|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD)(=)("[^"<]{8,}"|'[^'<]{8,}'|[^\s"'<&;]{8,})/gi, build: (...m) => `${m[1]}${m[2]}<redacted:env#${redactionFingerprint(m[3].replace(/^["']|["']$/g, ""))}>` },
 	{ re: /(\bbearer\s+)([A-Za-z0-9._~+/=-]{8,})/gi, build: (...m) => `${m[1]}<redacted:bearer#${redactionFingerprint(m[2])}>` },
 ];
 
@@ -2185,9 +2560,15 @@ const REDACT_CONTEXT_RULES: ReadonlyArray<{ re: RegExp; build: (...m: string[]) 
  *  password raw. All patterns are character classes + bounded/greedy
  *  quantifiers — no nested quantifiers, no backtrack blowup. */
 const REDACT_TOKEN_SHAPES: ReadonlyArray<{ type: string; re: RegExp }> = [
+	{ type: "pem", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g },
 	{ type: "jwt", re: /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}/g },
 	{ type: "github_pat", re: /github_pat_[A-Za-z0-9_]{22,}/g },
 	{ type: "gh", re: /gh[posur]_[A-Za-z0-9]{30,}/g },
+	{ type: "gitlab_pat", re: /glpat-[A-Za-z0-9_-]{15,}/g },
+	{ type: "npm", re: /\bnpm_[A-Za-z0-9]{20,}/g },
+	{ type: "pypi", re: /\bpypi-[A-Za-z0-9_-]{20,}/g },
+	{ type: "stripe", re: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/g },
+	{ type: "hf", re: /\bhf_[A-Za-z0-9]{20,}/g },
 	{ type: "sk-ant", re: /sk-ant-[A-Za-z0-9_-]{20,}/g },
 	{ type: "sk", re: /sk-[A-Za-z0-9][A-Za-z0-9_-]{15,}/g },
 	{ type: "pk", re: /pk-[A-Za-z0-9][A-Za-z0-9_-]{15,}/g },
@@ -2207,25 +2588,69 @@ function redactString(s: string): string {
 	return out;
 }
 
-/** Audit redaction: recursively processes every string value of the record
- *  (input/actionLine/transcript/reason/fallback…), returning a fresh tree and
- *  never mutating the caller's object (pendingAudit is spread later for the
- *  userAnswer finalize). Exotic objects (Date, …) pass through untouched —
- *  JSON.stringify keeps authority over their serialization. Applies to the
- *  persisted copy only — the adjudication pipeline and the classifier input
- *  keep the raw text: the fact that a command carries a secret is itself an
- *  adjudication signal (ADR-0007). */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+/** Iterative audit redaction: processes every string value in nested plain objects
+ *  and arrays using an explicit stack (no call-stack limit on 30k+ deep payloads),
+ *  returning a fresh tree without mutating the caller's object. Exotic objects
+ *  (Date, …) pass through untouched. Applies to persisted audit records and
+ *  historical transcript lines; the current action under review stays raw. */
 export function redactSecrets<T>(value: T): T {
 	if (typeof value === "string") return redactString(value) as T;
-	if (Array.isArray(value)) return value.map((v) => redactSecrets(v)) as T;
-	if (value !== null && typeof value === "object") {
-		const proto = Object.getPrototypeOf(value);
-		if (proto !== Object.prototype && proto !== null) return value;
-		const out: Record<string, unknown> = {};
-		for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = redactSecrets(v);
-		return out as T;
+	if (!Array.isArray(value) && !isPlainObject(value)) return value;
+
+	const root: unknown = Array.isArray(value) ? new Array(value.length) : {};
+	const seen = new WeakMap<object, unknown>([[value as object, root]]);
+	const stack: Array<{ src: unknown; dst: unknown }> = [{ src: value, dst: root }];
+
+	while (stack.length > 0) {
+		const { src, dst } = stack.pop()!;
+		if (Array.isArray(src)) {
+			const dstArr = dst as unknown[];
+			for (let i = 0; i < src.length; i++) {
+				const v = src[i];
+				if (typeof v === "string") {
+					dstArr[i] = redactString(v);
+				} else if (Array.isArray(v) || isPlainObject(v)) {
+					const cached = seen.get(v as object);
+					if (cached !== undefined) {
+						dstArr[i] = cached;
+					} else {
+						const child: unknown = Array.isArray(v) ? new Array(v.length) : {};
+						seen.set(v as object, child);
+						dstArr[i] = child;
+						stack.push({ src: v, dst: child });
+					}
+				} else {
+					dstArr[i] = v;
+				}
+			}
+		} else {
+			const dstObj = dst as Record<string, unknown>;
+			for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+				if (typeof v === "string") {
+					dstObj[k] = redactString(v);
+				} else if (Array.isArray(v) || isPlainObject(v)) {
+					const cached = seen.get(v as object);
+					if (cached !== undefined) {
+						dstObj[k] = cached;
+					} else {
+						const child: unknown = Array.isArray(v) ? new Array(v.length) : {};
+						seen.set(v as object, child);
+						dstObj[k] = child;
+						stack.push({ src: v, dst: child });
+					}
+				} else {
+					dstObj[k] = v;
+				}
+			}
+		}
 	}
-	return value;
+	return root as T;
 }
 
 /** Audit sink (#54): append-only and fail-soft (the first write failure surfaces
@@ -2240,29 +2665,16 @@ export class AuditLog {
 		// sessionId comes from the host with no shape guarantee: narrow to a safe filename charset
 		const file = path.join(this.dir, `${record.sessionId.replace(/[^a-zA-Z0-9_-]/g, "_")}.jsonl`);
 		try {
-			fs.mkdirSync(this.dir, { recursive: true });
-			// ADR-0007: redact the persisted copy only (new tree — the caller's
-			// pendingAudit object is spread later for the userAnswer finalize);
-			// a redaction failure fails open: record integrity over hygiene
+			fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
 			let persisted: AuditRecord = record;
 			if (this.redact) {
 				try {
 					persisted = redactSecrets(record);
 				} catch {
-					// Recursion depth exceeded (audit run-1): failing open here
-					// persisted the raw record — the exact secret the redaction
-					// exists to scrub. Fall back to serialize-then-redact: a flat
-					// string has no structure to recurse into (the JSON scalars
-					// survive the round-trip untouched; serializer stack depth
-					// exceeds the recursive redactor's by ~2x on every supported
-					// runtime). Only if serialization too fails does the
-					// record-integrity-over-hygiene stance apply.
-					try {
-						persisted = JSON.parse(redactString(JSON.stringify(record))) as AuditRecord;
-					} catch { /* fail-open: record integrity over hygiene */ }
+					/* fail-open: record integrity over hygiene */
 				}
 			}
-			fs.appendFileSync(file, JSON.stringify(persisted) + "\n");
+			fs.appendFileSync(file, JSON.stringify(persisted) + "\n", { mode: 0o600 });
 		} catch (err) {
 			if (!this.warned) {
 				this.warned = true;
@@ -2572,6 +2984,7 @@ export async function adjudicate(
 		// carries the applied verdict; a shadow rescue (no effective) keeps the deny.
 		const effAskHeadless = eff?.verdict === "ask" && !env.hasUI;
 		const fcRecord = buildRecord({ verdict: eff ? (effAskHeadless ? "deny" : eff.verdict) : "deny", reason: eff?.reason ?? reason, source: "fail-closed", degraded: effAskHeadless }, null);
+		if (eff) fcRecord.firstLayerError = reason;
 		if (cascade.fb) fcRecord.fallback = cascade.fb;
 		if (eff?.verdict === "ask" && env.hasUI) {
 			return { verdict: "ask", reason: eff.reason, source: eff.source, degraded: false, ...(state.audit ? { pendingAudit: fcRecord } : {}) };
@@ -2604,6 +3017,7 @@ export async function adjudicate(
 	const appliedAskHeadless = !env.hasUI && effVerdict === "ask";
 	const fcRescued = cascade.effective !== undefined && outcome.source === "fail-closed";
 	const grayRecord = buildRecord({ verdict: appliedAskHeadless ? "deny" : fcRescued ? effVerdict : outcome.verdict, reason: fcRescued ? effReason : outcome.reason, source: outcome.source, degraded: appliedAskHeadless }, outcome.auditRaw ?? null);
+	if (fcRescued) grayRecord.firstLayerError = outcome.reason;
 	if (outcome.context) grayRecord.context = outcome.context;
 	if (cascade.demoted) grayRecord.demoted = true;
 	if (cascade.fb) grayRecord.fallback = cascade.fb;

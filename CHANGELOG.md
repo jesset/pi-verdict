@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [Unreleased]
+
+### Security
+
+- **Host path normalization parity**: Added a single boundary path normalizer (`resolveHostPath`) matching pi's `resolveToCwd` / `resolveReadPath` behavior (Unicode space replacement, leading `@` stripping, Windows shell-path conversion, strict `~`/`~/` expansion, `file://` URL percent-decoding with fail-closed rejection on malformed URLs, and macOS read-tool fallback variants). Closes parser-differential bypasses where `@`-prefixed or `file://` percent-encoded paths bypassed layer-0 self-protection, S0/S1/S3 floors, `denyPaths`, user `deny` rules, and in-cwd write boundaries.
+- **Self-protection for `pi install npm:pi-verdict` layout ([ADR-0001](docs/adr/0001-self-protection-layer.md))**: `resolveAgentDir` and `buildProtectedSet` now recognize `<agentDir>/npm/node_modules/<pkg>/` installs, shield the package directory and `<agentDir>/extensions/` root uniformly across all pi install forms, and include existing files in the tamper baseline.
+- **Project-local executable entry points**: Writes to `<cwd>/.pi/extensions/**`, `<cwd>/.pi/npm/**`, and `<cwd>/.pi/settings.json` now deny at S3 (degrading to `gray` when `builtinDenyFloor: false`) instead of receiving deterministic in-cwd `allow`.
+- **Scope-tool S0 scan fails closed on truncation**: When `grep`/`find`/`ls` subtree scanning reaches the 500-entry or 8-depth bound without finding S0 material, the call now grades `gray` (classifier adjudication) instead of returning deterministic rule `allow`.
+- **Self-protection case-folding and recursive MCP input inspection**: Case-insensitive platforms (`darwin`/`win32`) now fold case in `isProtectedWritePath`, `isProtectedReadPath`, and `bashPatterns` (plus `${HOME}`/`${PI_CODING_AGENT_DIR}` variants). MCP and custom tool inputs are scanned iteratively across nested arrays and objects with `subtree = true` on full values plus embedded path/URI extraction, without blocking benign prose.
+- **Bash operand, S0, danger floor, user `deny`, and UTF-8 `denyPaths` hardening**:
+  - `classifyBash` now accepts session `cwd` instead of using `process.cwd()`. Operand extraction splits unquoted newlines, strips quotes, unwraps `env`/`command`/`nice`/`nohup`/`time`/`exec`/`timeout` and env assignments, extracts `< file` redirections and `-f`/`--file`/`--from-file` flag targets, and skips valued grep/jq/head/tail flags (fixing `rg -g "*.ts" credentials src/` false denies).
+  - Expanded S0 to cover `id_ed25519`/`id_ecdsa`/`id_dsa`, `.env_*`/`.env-*`, and `~/.pi/agent/mcp-auth.json`. Expanded bash danger rules to cover 5-digit and group/owner-only octal setuid modes (`04755`, `4750`), `git reset <args> --hard`, and `+ref` force pushes (`git push origin +main`).
+  - User `deny` regexes on file tools now match against rebuilt dual forms so project-local symlinks cannot bypass user deny rules.
+  - `bashPathTokens` and its `BASH_PATH_TOKENS` oracle now include non-ASCII UTF-8 path characters so `denyPaths` matches non-ASCII directory names in bash commands.
+- **Audit secret redaction and transcript scrubbing ([ADR-0007](docs/adr/0007-audit-secret-redaction.md))**:
+  - Replaced recursive `redactSecrets` with an explicit-stack iterative walker (eliminating call-stack exhaustion on 35k-deep payloads and removing the `JSON.stringify` fallback that broke double-quoted env matching).
+  - Added redaction rules for HTTP auth/API headers (`X-Api-Key`, `PRIVATE-TOKEN`, `Authorization: Basic/Token`, `Cookie`), JSON secret fields, non-HTTP DB/service URIs (`postgres://`, `redis://`, `mongodb+srv://`, `amqp://`, `ssh://`), `curl --user`, single-quoted and bare `PASSWORD`/`PASSWD` assignments, PEM private keys, and `glpat-`/`npm_`/`pypi-`/`sk_live_`/`hf_` tokens.
+  - Historical tool-call lines in classifier transcripts are now redacted before sending to the classifier (stopping 10x secret fan-out across subsequent calls), while the current action under review stays raw as an adjudication signal.
+  - Tightened `AuditLog` directory/file permissions to `0o700`/`0o600`.
+
+### Fixed
+
+- **Classifier action summaries**: `toolCallLine` now preserves content previews for `write`, diff summaries for `edit`, and full JSON arguments for MCP/custom tools instead of dropping non-`path` fields.
+- **Rescued `fail-closed` diagnostics**: Audit records for fail-closed calls rescued by an enforcing fallback now preserve the original first-layer failure reason in `firstLayerError`.
+
 ## [0.17.0] - 2026-12-03
 
 ### Added
