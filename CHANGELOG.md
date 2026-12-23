@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [0.18.0] - 2026-12-23
+
+### Breaking Changes
+
+- **Minimum host raised to `@earendil-works/pi-coding-agent >= 1.11.0`**: `peerDependencies` now requires `>=1.11.0` and `devDependencies` tracks `1.11.0`. Pre-1.11.0 path compatibility has been dropped (`pi 0.99–1.10` remain on `0.17.1`; `pi < 0.99` and `omp` remain on `0.12.x`).
+- **Removed `codemodeNestedCalls: "rules-only"` ([ADR-0006](docs/adr/0006-codemode-nested-calls-policy.md) amendment)**: Nested calls (including `codemode` and any other caller setting `parentToolCallId`) now always run the full adjudication pipeline. Legacy `codemodeNestedCalls` entries in `pi-verdict.json` are ignored with a one-shot `session_start` warning directing users to `ignoreTools` and `allow` rules. Audit attribution (`toolCallId`/`parentToolCallId`) is retained; the `policy: "rules-only"` field and `"rule"` audit source are removed.
+
+### Security
+
+- **Aligned path normalization with `pi 1.11.0` (`resolveToCwd` / `readCandidates`)**:
+  - Removed leading `@` stripping and Unicode-space folding from `resolveHostPath` primary paths, closing ordinary-ASCII project-local symlink bypasses (`@cfg`, `@ext`, `@verdicts`, `@ssh/known_hosts`), `denyPaths` symlink bypasses (`@dp`, `dp\u3000link`), bash operand bypasses (`cat @ssh/known_hosts`), and `isSubagentArtifactWrite` mis-exemptions.
+  - Added `macOsVariants`, `readSpellings`, and segment-wise `fileUrlVariants` (without varying `cwd` or home) across `classifyPath`, `userRuleTargets`, `isProtectedWritePath`, `scopeContainsS0`, and `edit` subagent-artifact checks, closing curly-apostrophe and Unicode-space `readCandidates` bypasses on `edit`, `ls`, `grep`, `read`, and `file://` URLs.
+  - Changed `user.allow` file-tool matching to intersection semantics across all resolved read-candidate spellings so `link\u3000out` cannot match an allow rule written for `link out`.
+  - Added explicit per-segment `decodeURIComponent` validation for `file://` URLs so both Node.js and Bun fail closed on malformed percent-encoding (e.g. `file:///%E0%A4%A`).
+
+### Added
+
+- **Dialog UX metadata**: Passed `{ blockedKind: "permission" }` on all three permission and config-tamper dialogs (`ctx.ui.confirm` x2 and ADR-0001 `ctx.ui.select`).
+- **PR-level real-host compatibility suite (`bun run test:compat`)**: Added `scripts/compat-smoke.mjs` verifying CLI flags, ASCII `@` / `U+3000` symlink defenses, `readCandidates` parity, `user.deny`/`user.allow` intersection, slash-provider/colon IDs/`models.json` `pi-decision` classifiers, removed `codemodeNestedCalls`, and RPC `hasUI=true` confirms against installed `pi 1.11.0`. Wired into both `.github/workflows/ci.yml` and `.github/workflows/publish.yml`.
+
+### Fixed
+
+- **Slash-provider, colon-bearing model IDs, and `isJevSpec` consistency**:
+  - Added guarded `listKnownProviders` (`getAll`/`getModelsOfType`), longest-first `splitKnownProvider`, and `splitProviderSpec` so slash-bearing provider IDs (e.g. URL-derived local providers) resolve on both primary and `classifierFallbackModel` layers without breaking minimal hosts/mocks.
+  - Added `resolveSpecWithThinking` to perform an exact lookup before stripping `:thinking`, preventing spurious warnings on `:BF16` and preserving literal `:low` model IDs.
+  - Updated `isJevSpec` to extract the model id after `splitKnownProvider` (falling back to `lastIndexOf("/")` when unregistered / `models: []`), stopping false `TYPESAFE_API_KEY` hints for URL-like provider IDs containing `"jev"`.
+  - Updated `JEV_UNAVAILABLE_HINT` to reference `pi ≥ 1.11` and custom `type: "classifier"` entries in `models.json`.
+- **Documentation accuracy**: Updated `CONTEXT.md`, `docs/configuration.md`, `docs/adr/0006-codemode-nested-calls-policy.md`, `README.md`, and `README.zh-CN.md` (including RPC `hasUI=true` dialog semantics, `parentToolCallId` scope, failed `npm:` install behavior on `pi ≥ 1.5.0`, and the in-process multi-extension trust boundary).
+
 ## [0.17.1] - 2026-12-18
 
 ### Security
