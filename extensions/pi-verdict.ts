@@ -591,14 +591,6 @@ interface UserRules {
 	/** #67: does the second layer adjudicate cascaded calls ("enforce", default since
 	 *  0.12.0) or only record its opinion while the human decides ("shadow")? */
 	classifierFallbackMode: "shadow" | "enforce";
-	/** #90/ADR-0006: nested-call policy. "gate" (default) = nested calls adjudicate
-	 *  identically to direct calls; "rules-only" = nested calls keep every
-	 *  deterministic layer (self-protection, floor, user rules, denyPaths + its ask)
-	 *  and skip only the classifier + cascade — the gray zone passes, because serial
-	 *  adjudication of codemode batches amplifies per-call latency (live-fire:
-	 *  ~350ms/call). Opt-in: rule-passing actions the classifier would have caught
-	 *  pass under rules-only (coverage is denyPaths-declaration-dependent). */
-	codemodeNestedCalls: "gate" | "rules-only";
 	/** ADR-0007: redact secret-shaped text from audit records before append.
 	 *  Default true; false is the explicit keep-raw escape hatch. */
 	auditRedactSecrets: boolean;
@@ -614,7 +606,7 @@ interface UserRules {
 	classifierContextFiles: boolean;
 }
 
-const EMPTY_RULES: UserRules = { allow: [], deny: [], denyPaths: [], ignoreTools: [], builtinDenyFloor: true, classifierModel: null, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, audit: false, notifyAllows: false, classifierMinConfidence: null, classifierFallbackModel: null, classifierFallbackMode: "enforce", codemodeNestedCalls: "gate", auditRedactSecrets: true, allowIntents: [], denyIntents: [], classifierContextFiles: false };
+const EMPTY_RULES: UserRules = { allow: [], deny: [], denyPaths: [], ignoreTools: [], builtinDenyFloor: true, classifierModel: null, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, audit: false, notifyAllows: false, classifierMinConfidence: null, classifierFallbackModel: null, classifierFallbackMode: "enforce", auditRedactSecrets: true, allowIntents: [], denyIntents: [], classifierContextFiles: false };
 
 /** This module's own file location (import.meta.url resolved; null = unresolvable). */
 const OWN_FILE_PATH: string | null = (() => {
@@ -762,9 +754,8 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 		if (minConfRaw !== undefined && minConfRaw !== null && !minConfOk) skipped.push(`classifierMinConfidence: ${JSON.stringify(minConfRaw)}`);
 		const fbModeRaw = raw.classifierFallbackMode;
 		if (fbModeRaw !== undefined && fbModeRaw !== "shadow" && fbModeRaw !== "enforce") skipped.push(`classifierFallbackMode: ${JSON.stringify(fbModeRaw)}`);
-		// #90: nested-call policy — invalid values skip into the one-shot warning channel
-		const nestedRaw = raw.codemodeNestedCalls;
-		if (nestedRaw !== undefined && nestedRaw !== "gate" && nestedRaw !== "rules-only") skipped.push(`codemodeNestedCalls: ${JSON.stringify(nestedRaw)}`);
+		// ADR-0006 amendment (0.18.0): rules-only nested-call exemption removed; warn once if the legacy key is still present
+		if (raw.codemodeNestedCalls !== undefined) skipped.push("codemodeNestedCalls: removed in 0.18.0 (nested calls always run the full gate; use ignoreTools and allow rules instead) — key ignored");
 		// ADR-0007: audit redaction — non-boolean values skip into the one-shot warning channel, redaction stays on
 		if (raw.auditRedactSecrets !== undefined && typeof raw.auditRedactSecrets !== "boolean") skipped.push(`auditRedactSecrets: ${JSON.stringify(raw.auditRedactSecrets)}`);
 		// ADR-0009: intents are single-line prose — only type-valid non-empty strings of
@@ -806,7 +797,6 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 				classifierFallbackModel: typeof raw.classifierFallbackModel === "string" && raw.classifierFallbackModel.trim() ? raw.classifierFallbackModel.trim() : null,
 				classifierMinConfidence: minConfOk ? minConfRaw : null,
 				classifierFallbackMode: fbModeRaw === undefined ? "enforce" : fbModeRaw === "enforce" ? "enforce" : "shadow", // invalid values land on the conservative shadow (standing invalid-config precedent); the key-less default is enforce
-				codemodeNestedCalls: nestedRaw === "rules-only" ? "rules-only" : "gate", // invalid values keep the safe default (gate)
 				auditRedactSecrets: raw.auditRedactSecrets !== false, // default on; only an explicit false disables (ADR-0007)
 				allowIntents,
 				denyIntents,
@@ -847,42 +837,92 @@ export type ResolvedHostPath =
 	| { ok: true; lexical: string; variants: string[] }
 	| { ok: false; reason: string };
 
+function macOsVariants(filePath: string): string[] {
+	const decomposed = filePath.normalize("NFD");
+	return [
+		filePath,
+		filePath.replace(/ (AM|PM)\./gi, `${NARROW_NO_BREAK_SPACE}$1.`),
+		decomposed,
+		filePath.replace(/'/g, "\u2019"),
+		decomposed.replace(/'/g, "\u2019"),
+	];
+}
+
+function readSpellings(filePath: string): string[] {
+	return [...macOsVariants(filePath), ...macOsVariants(filePath.replace(UNICODE_SPACES, " "))];
+}
+
+function fileUrlVariants(href: string): string[] {
+	let url: URL;
+	let names: string[][];
+	try {
+		url = new URL(href);
+		names = url.pathname.split("/").map((name) => readSpellings(decodeURIComponent(name)));
+	} catch {
+		return [];
+	}
+	const changed = new Set<string>();
+	for (let form = 1; form < names[0].length; form++) {
+		if (names.every((name) => name[form] === name[0])) continue;
+		const varied = new URL(url);
+		varied.pathname = names.map((name) => encodeURIComponent(name[form]).replace(/%3A/gi, ":")).join("/");
+		try {
+			changed.add(fileURLToPath(varied.href));
+		} catch {
+			// Primary URL already passed fileURLToPath; skip unverifiable derived URL spellings
+		}
+	}
+	return [...changed];
+}
+
 /**
- * Single boundary normalizer aligned with pi's resolveToCwd / resolveReadPath:
- * Unicode space replacement, leading `@` strip, Windows shell-path conversion,
- * `~` (and optional `$HOME`) expansion, `file://` URL decoding, and macOS
- * read-tool fallback spellings. Malformed `file://` URLs fail closed.
+ * Single boundary normalizer aligned with pi >= 1.11.0 path-utils:
+ * literal spellings (no leading `@` strip and no Unicode-space folding on
+ * write paths), Windows shell-path conversion, `~` (and optional `$HOME`)
+ * expansion, `file://` URL decoding, and readCandidates fallback spellings
+ * (macOS variants + Unicode-space folding, plus segment-wise file:// URL forms)
+ * without varying `cwd` or home. Malformed `file://` URLs fail closed.
  */
 export function resolveHostPath(
 	raw: string,
 	cwd: string,
 	options: { expandDollarHome?: boolean; includeReadVariants?: boolean } = {},
 ): ResolvedHostPath {
-	let s = raw.replace(UNICODE_SPACES, " ");
-	if (s.startsWith("@")) s = s.slice(1);
-	if (process.platform === "win32") s = normalizeWindowsShellPath(s);
-	if (options.expandDollarHome) {
-		s = s.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|\\|$)/, os.homedir());
-	}
-	s = expandHome(s);
-	if (/^file:\/\//i.test(s)) {
+	const expandOne = (input: string): string => {
+		let s = input;
+		if (process.platform === "win32") s = normalizeWindowsShellPath(s);
+		if (options.expandDollarHome) {
+			s = s.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|\\|$)/, os.homedir());
+		}
+		return expandHome(s);
+	};
+	if (/^file:\/\//i.test(raw)) {
+		let primary: string;
 		try {
-			s = fileURLToPath(s);
+			// Also decode each segment explicitly: Bun's fileURLToPath silently accepts
+			// malformed percent-escapes (e.g. %E0%A4%A -> "") where Node throws URIError.
+			for (const seg of new URL(raw).pathname.split("/")) decodeURIComponent(seg);
+			primary = fileURLToPath(raw);
 		} catch (err) {
 			return { ok: false, reason: `invalid file:// path (${err instanceof Error ? err.message : String(err)})` };
 		}
+		const lexical = path.resolve(cwd, primary);
+		const variants = [lexical];
+		if (options.includeReadVariants) {
+			for (const v of fileUrlVariants(raw)) {
+				const abs = path.resolve(cwd, v);
+				if (!variants.includes(abs)) variants.push(abs);
+			}
+		}
+		return { ok: true, lexical, variants };
 	}
-	const lexical = path.resolve(cwd, s);
+	const lexical = path.resolve(cwd, expandOne(raw));
 	const variants = [lexical];
 	if (options.includeReadVariants) {
-		const add = (v: string) => {
-			if (!variants.includes(v)) variants.push(v);
-		};
-		const nfd = lexical.normalize("NFD");
-		add(lexical.replace(/ (AM|PM)\./gi, `${NARROW_NO_BREAK_SPACE}$1.`));
-		add(nfd);
-		add(lexical.replace(/'/g, "\u2019"));
-		add(nfd.replace(/'/g, "\u2019"));
+		for (const sp of readSpellings(raw)) {
+			const abs = path.resolve(cwd, expandOne(sp));
+			if (!variants.includes(abs)) variants.push(abs);
+		}
 	}
 	return { ok: true, lexical, variants };
 }
@@ -972,7 +1012,7 @@ const S3_PI_PROJECT_EXEC = [/(^|\/)\.pi\/(extensions|npm)(\/|$)/i, /(^|\/)\.pi\/
 
 /** read 类工具:S0 读取即高危(deny),其余读取放行。isWrite: write/edit 走完整分级 */
 function classifyPath(toolName: string, rawPath: string, cwd: string, isWrite: boolean, floorOn: boolean): RuleResult {
-	const resolved = resolveHostPath(rawPath, cwd, { includeReadVariants: !isWrite });
+	const resolved = resolveHostPath(rawPath, cwd, { includeReadVariants: toolName !== "write" });
 	if (!resolved.ok) return { verdict: "deny", reason: `invalid path spelling: ${resolved.reason}` };
 	// Dual-form matching (#20): rules test every canonical form of the target —
 	// a project-local symlink aliasing ~/.ssh or a .git/hooks dir must not pass
@@ -1083,18 +1123,23 @@ function scopeContainsS0(root: string): ScopeScanResult {
 
 /** User-rule match targets: commands match the full command string; file tools
  *  test every canonical form (dual-form rebuilt) against user deny rules so symlink
- *  aliases cannot bypass a user deny regex, while user allow tests the lexical target. */
-function userRuleTargets(toolName: string, input: Record<string, unknown>, cwd: string): { deny: string[]; allow: string } | null {
+ *  aliases cannot bypass a user deny regex, while user allow must match every
+ *  resolved read-candidate spelling (intersection semantics). */
+function userRuleTargets(toolName: string, input: Record<string, unknown>, cwd: string): { deny: string[]; allow: string[] } | null {
 	const kind = toolKind(toolName);
 	if (kind === "command") {
 		const cmd = String(input.command ?? "");
-		return { deny: [cmd], allow: cmd };
+		return { deny: [cmd], allow: [cmd] };
 	}
 	if (kind === "file") {
 		const p = typeof input.path === "string" && input.path ? input.path : null;
-		const resolved = p ? resolveHostPath(p, cwd) : isScopeTool(toolName) ? resolveHostPath(cwd, cwd) : null;
+		const resolved = p
+			? resolveHostPath(p, cwd, { includeReadVariants: toolName !== "write" })
+			: isScopeTool(toolName)
+				? resolveHostPath(cwd, cwd)
+				: null;
 		if (!resolved || !resolved.ok) return null;
-		return { deny: resolvePathForms(resolved, "rebuilt"), allow: resolved.lexical };
+		return { deny: resolvePathForms(resolved, "rebuilt"), allow: [...resolved.variants] };
 	}
 	return null;
 }
@@ -1511,7 +1556,7 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
  *  nearest existing ancestor, #20) */
 export function isProtectedWritePath(rawPath: string, cwd: string, prot: ProtectedSet): boolean {
 	if (!rawPath) return false;
-	const resolved = resolveHostPath(rawPath, cwd);
+	const resolved = resolveHostPath(rawPath, cwd, { includeReadVariants: true });
 	if (!resolved.ok) return true;
 	for (const c of resolvePathForms(resolved, "rebuilt")) {
 		if (prot.exact.some((e) => pathEquals(c, e))) return true;
@@ -1581,9 +1626,9 @@ function hitsProtectedString(v: string, cwd: string, prot: ProtectedSet): boolea
  *  to the classifier. Gated to headless sessions at the call site — an
  *  interactive session keeps its ask capability. */
 const SUBAGENT_ARTIFACTS_SEG = /(^|\/)subagent-artifacts(\/|$)/;
-export function isSubagentArtifactWrite(rawPath: string, cwd: string, prot: ProtectedSet): boolean {
+export function isSubagentArtifactWrite(rawPath: string, cwd: string, prot: ProtectedSet, includeReadVariants = false): boolean {
 	if (prot.runtimeWritePrefixes.length === 0 || !rawPath) return false;
-	const resolved = resolveHostPath(rawPath, cwd);
+	const resolved = resolveHostPath(rawPath, cwd, { includeReadVariants });
 	if (!resolved.ok) return false;
 	const forms = resolvePathForms(resolved, "rebuilt");
 	const inTree = (f: string) => prot.runtimeWritePrefixes.some((p) => f === p || f.startsWith(p + path.sep));
@@ -1754,11 +1799,19 @@ function classifyByRules(toolName: string, input: Record<string, unknown>, cwd: 
 		// other built-in S0 deny.
 		base = classifyPath(toolName, p ?? cwd, cwd, false, user.builtinDenyFloor);
 		if (base.verdict !== "deny") {
-			const scopeRoot = resolveHostPath(p ?? cwd, cwd);
+			const scopeRoot = p !== undefined ? resolveHostPath(p, cwd, { includeReadVariants: true }) : resolveHostPath(cwd, cwd);
 			if (!scopeRoot.ok) {
 				base = { verdict: "deny", reason: `invalid scope path: ${scopeRoot.reason}` };
 			} else {
-				const scan = scopeContainsS0(scopeRoot.lexical);
+				let scan: ScopeScanResult = "clean";
+				for (const root of scopeRoot.variants) {
+					const r = scopeContainsS0(root);
+					if (r === "hit") {
+						scan = "hit";
+						break;
+					}
+					if (r === "truncated") scan = "truncated";
+				}
 				if (scan === "hit") {
 					base = user.builtinDenyFloor
 						? { verdict: "deny", reason: "S0 secrets/credential file inside the search scope (scope tool)" }
@@ -1789,9 +1842,7 @@ function classifyByRules(toolName: string, input: Record<string, unknown>, cwd: 
 		// into the agent context, so plaintext there would leak the declaration.
 		const hit = hitDenyPaths(toolName, input, cwd, denyPathBases);
 		if (hit) return { verdict: "ask", reason: "user-declared protected path (denyPaths) [path withheld; see pi-verdict.json]", detail: hit };
-		for (const re of user.allow) {
-			if (re.test(targets.allow)) return { verdict: "allow", reason: "user allow rule" };
-		}
+		if (user.allow.length > 0 && targets.allow.length > 0 && targets.allow.every((t) => user.allow.some((re) => re.test(t)))) return { verdict: "allow", reason: "user allow rule" };
 	}
 	return base;
 }
@@ -2488,9 +2539,8 @@ export interface AuditRecord {
 	verdict: "allow" | "ask" | "deny";
 	reason: string;
 	/** #62: protected-path asks are recorded too — their user answers grade the
-	 *  denyPaths rules; rule allow/deny verdicts remain unaudited. "rule" exists for
-	 *  one audited rule-layer outcome: the rules-only nested passthrough (#90). */
-	source: "model" | "fail-closed" | "protected-path" | "rule";
+	 *  denyPaths rules; rule allow/deny verdicts remain unaudited. */
+	source: "model" | "fail-closed" | "protected-path";
 	degraded: boolean;
 	/** #62 ground truth: the user's answer to an interactive ask confirm. Present only
 	 *  on records whose confirm actually ran; headless/degraded asks omit it. */
@@ -2503,8 +2553,6 @@ export interface AuditRecord {
 	/** #90: set iff another tool (a codemode script) issued this call — the audit
 	 *  attribution that makes nested calls distinguishable from direct ones. */
 	parentToolCallId?: string;
-	/** #90: the nested-call policy in effect for a rules-only passthrough record. */
-	policy?: "rules-only";
 	/** #62: protected-path records only — the matched path. */
 	detail?: string;
 	/** #67: the confidence floor fired — the first-layer verdict was demoted. */
@@ -2918,7 +2966,7 @@ export async function adjudicate(
 	// already ruled above (declarations beat the built-in exemption), and only the
 	// gray grade is lifted. An interactive session keeps its ask capability, so the
 	// exemption stays headless-only. Read and bash are deliberately NOT exempt.
-	if (rule.verdict === "gray" && !env.hasUI && (call.toolName === "write" || call.toolName === "edit") && isSubagentArtifactWrite(String(call.input.path ?? ""), env.cwd, state.prot)) {
+	if (rule.verdict === "gray" && !env.hasUI && (call.toolName === "write" || call.toolName === "edit") && isSubagentArtifactWrite(String(call.input.path ?? ""), env.cwd, state.prot, call.toolName === "edit")) {
 		return { verdict: "allow", reason: "subagent artifacts (headless) — deterministic write exemption (ADR-0008)", source: "rule", degraded: false };
 	}
 
@@ -2956,17 +3004,6 @@ export async function adjudicate(
 		// headless: the ask degrades to deny — recorded like the gray-zone rule (the effective post-degradation verdict is what lands in the record)
 		state.audit?.append({ ...buildRecord({ verdict: "deny", reason: rule.reason ?? "", source: "protected-path", degraded: true }, null), detail: rule.detail });
 		return { verdict: "deny", reason: rule.reason ?? "", detail: rule.detail, source: "protected-path", degraded: true };
-	}
-
-	// ADR-0006 (#90): the layered-exemption policy. Nested calls under rules-only have
-	// already passed every deterministic layer above (self-protection, floor, user
-	// rules, denyPaths + its ask) — only the intelligence layer is skipped: the gray
-	// zone passes. Audited when audit is on (source rule + policy marker): the user
-	// needs corpus data on what the opt-in actually let through.
-	if (call.parentToolCallId !== undefined && state.userRules.codemodeNestedCalls === "rules-only") {
-		const reason = "codemodeNestedCalls rules-only: gray-zone passthrough (nested call — deterministic layers only)";
-		state.audit?.append({ ...buildRecord({ verdict: "allow", reason, source: "rule", degraded: false }, null), policy: "rules-only" });
-		return { verdict: "allow", reason, source: "rule", degraded: false };
 	}
 
 	// 灰区 → 分类器;无可用模型 → fail-closed
@@ -3107,7 +3144,7 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 		}
 		// ask → 人工确认;非交互已在管线内降级,能走到这里的必有 UI
 		if (v.source === "protected-path") {
-			const ok = await ctx.ui.confirm("🛡️ Auto Mode: protected path", `${action}\n\n${v.reason}\n\nProtected path: ${v.detail ?? "(see pi-verdict.json)"}\n\nAllow this access?`);
+			const ok = await ctx.ui.confirm("🛡️ Auto Mode: protected path", `${action}\n\n${v.reason}\n\nProtected path: ${v.detail ?? "(see pi-verdict.json)"}\n\nAllow this access?`, { blockedKind: "permission" });
 			if (ok) {
 				// debug notify 不带 action 行:同上,通知不得携带受保护路径明文
 				if (debug) ctx.ui.notify("🛡️ allow (protected-path confirm)", "info");
@@ -3115,7 +3152,7 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 			}
 			return { block: true, reason: blockedReason("user-declined", "user declined protected-path access") };
 		}
-		const ok = await ctx.ui.confirm("🛡️ Auto Mode confirmation", `${action}\n\nClassifier opinion: ${v.reason}\n\nAllow execution?`);
+		const ok = await ctx.ui.confirm("🛡️ Auto Mode confirmation", `${action}\n\nClassifier opinion: ${v.reason}\n\nAllow execution?`, { blockedKind: "permission" });
 		return ok ? undefined : { block: true, reason: blockedReason("user-declined", "user declined") };
 	}
 
@@ -3179,8 +3216,6 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	const toggleHint = () => (registeredToggleKey ? ` · toggle: ${registeredToggleKey}` : "");
 	/** Status line denyPaths count (ADR-0002): shown only when configured */
 	const denyPathsHint = () => (state.userRules.denyPaths.length > 0 ? `\ndenyPaths: ${state.userRules.denyPaths.length} active` : "");
-	/** #90: nested-call policy hint — shown only when the exemption is active */
-	const nestedPolicyHint = () => (state.userRules.codemodeNestedCalls === "rules-only" ? "\nnested calls: rules-only (deterministic layers only — the gray zone passes)" : "");
 	/** Status line audit hint (#54): shown only while the sink is active */
 	const auditHint = () => (state.audit ? `\naudit: on → ${state.audit.dir}` : "");
 	/** Status line classifier-context hint (ADR-0009): shown only when something is declared;
@@ -3207,7 +3242,7 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 			const arg = args.trim().toLowerCase();
 			// 裸调用:只读状态展示,无副作用
 			if (arg === "") {
-				ctx.ui.notify(`${enabled ? "🛡️ Auto Mode: on" : "Auto Mode: off"}\n${denyPathsHint()}${nestedPolicyHint()}${auditHint()}${contextHint()}${fallbackHint()}\nUsage: /automode on|off|config${toggleHint()}`, "info");
+				ctx.ui.notify(`${enabled ? "🛡️ Auto Mode: on" : "Auto Mode: off"}\n${denyPathsHint()}${auditHint()}${contextHint()}${fallbackHint()}\nUsage: /automode on|off|config${toggleHint()}`, "info");
 			return;
 			}
 			// config 子命令:显示配置文件路径
@@ -3253,18 +3288,64 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	}
 
 	/** ADR-0005: jev-specialized unavailable wording — the real causes on the native
-	 *  path: the host must offer native classifier support (pi ≥ 0.99) and a credential
-	 *  for one of the transports. */
+	 *  path: the host must offer native classifier support (pi ≥ 1.11) and a credential
+	 *  for one of the transports (or a custom type: "classifier" entry in models.json). */
 	const JEV_UNAVAILABLE_HINT =
-		"jev needs a pi ≥ 0.99 host (native classifier support) and a credential: TYPESAFE_API_KEY (typesafe direct), or the provider's login/API key for the catalog transports (openrouter, opencode, cloudflare-workers-ai, vercel-ai-gateway)";
+		"jev needs a pi ≥ 1.11 host (native classifier support) and a credential: TYPESAFE_API_KEY (typesafe direct), the provider's login/API key for the catalog transports (openrouter, opencode, cloudflare-workers-ai, vercel-ai-gateway), or a custom type: \"classifier\" entry in models.json (e.g. local pi-decision)";
+
+	/** Known provider IDs from both chat and native classifier registries, guarded
+	 *  for minimal hosts/mocks that omit list methods. */
+	function listKnownProviders(ctx: ExtensionContext): string[] {
+		const out = new Set<string>();
+		const registry = ctx.modelRegistry as {
+			getAll?: () => ReadonlyArray<{ provider?: string }>;
+			getModelsOfType?: (type: "classifier") => ReadonlyArray<{ provider?: string }>;
+		};
+		if (typeof registry.getAll === "function") {
+			for (const m of registry.getAll()) {
+				if (typeof m?.provider === "string" && m.provider) out.add(m.provider);
+			}
+		}
+		if (typeof registry.getModelsOfType === "function") {
+			for (const m of registry.getModelsOfType("classifier")) {
+				if (typeof m?.provider === "string" && m.provider) out.add(m.provider);
+			}
+		}
+		return [...out];
+	}
+
+	/** Longest-first case-insensitive match against registered provider IDs, allowing
+	 *  provider IDs that contain "/" (e.g. URL-derived local provider IDs). Returns
+	 *  null when no registered provider matches. */
+	function splitKnownProvider(ctx: ExtensionContext, specPart: string): { provider: string; id: string } | null {
+		const lower = specPart.toLowerCase();
+		let best: { provider: string; id: string } | null = null;
+		for (const provider of listKnownProviders(ctx)) {
+			const prefix = provider.trim().toLowerCase();
+			if (!prefix || (best && best.provider.length >= provider.length)) continue;
+			const slash = lower.indexOf("/", prefix.length);
+			if (slash === -1 || lower.slice(0, slash).trim() !== prefix) continue;
+			const id = specPart.slice(slash + 1).trim();
+			if (id) best = { provider, id };
+		}
+		return best;
+	}
+
+	function splitProviderSpec(ctx: ExtensionContext, specPart: string): { provider: string; id: string } | null {
+		const known = splitKnownProvider(ctx, specPart);
+		if (known) return known;
+		const slash = specPart.indexOf("/");
+		if (slash <= 0 || slash === specPart.length - 1) return null;
+		return { provider: specPart.slice(0, slash), id: specPart.slice(slash + 1) };
+	}
 
 	/** True when the spec's model id names a jev model on any native transport — keys
-	 *  the unavailable wording above. Legitimate ids across transports: jev-latest,
-	 *  ~typesafe/jev-latest, typesafe/jev-1.13, jev-1.13(-free), typesafe/jev,
-	 *  typesafe-ai/jev (0.12's exact-match predicate covered the one registered slug;
-	 *  the native catalog has several, hence id-contains-jev). */
-	function isJevSpec(specPart: string): boolean {
-		const id = specPart.slice(specPart.indexOf("/") + 1);
+	 *  the unavailable wording above. Uses the registered provider split when known,
+	 *  otherwise falls back to the segment after the last "/" so URL-like provider
+	 *  IDs containing "jev" do not false-match. */
+	function isJevSpec(specPart: string, ctx?: ExtensionContext): boolean {
+		const known = ctx ? splitKnownProvider(ctx, specPart) : null;
+		const id = known ? known.id : specPart.slice(specPart.lastIndexOf("/") + 1);
 		return id.includes("jev");
 	}
 
@@ -3272,8 +3353,8 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	 *  anything else the generic miss; `tail` carries the layer's fallback
 	 *  semantics with its leading separator. (Extracted from two previously
 	 *  lockstep-synchronized ternaries — see CHANGELOG [Unreleased].) */
-	function unavailableNotice(subject: string, raw: string, specPart: string, tail: string): string {
-		return isJevSpec(specPart)
+	function unavailableNotice(subject: string, raw: string, specPart: string, tail: string, ctx?: ExtensionContext): string {
+		return isJevSpec(specPart, ctx)
 			? `pi-verdict: ${subject} "${raw}" unavailable — ${JEV_UNAVAILABLE_HINT}${tail}`
 			: `pi-verdict: ${subject} "${raw}" unavailable (not found or no configured auth)${tail}`;
 	}
@@ -3288,10 +3369,9 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	 *  null when the spec does not resolve; the layer's fallback semantics stay with
 	 *  the caller. */
 	function findSpecModel(ctx: ExtensionContext, specPart: string, level: string | null, layer: "classifier" | "fallback"): ResolvedSpec | null {
-		const slash = specPart.indexOf("/");
-		if (slash <= 0) return null;
-		const provider = specPart.slice(0, slash);
-		const id = specPart.slice(slash + 1);
+		const split = splitProviderSpec(ctx, specPart);
+		if (!split) return null;
+		const { provider, id } = split;
 		const findOfType = (ctx.modelRegistry as { findOfType?: (type: "classifier", provider: string, id: string) => NativeClassifierSpec | undefined }).findOfType;
 		if (typeof findOfType === "function") {
 			const native = findOfType.call(ctx.modelRegistry, "classifier", provider, id);
@@ -3307,6 +3387,26 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 		const chat = ctx.modelRegistry.find(provider, id);
 		if (!chat || !ctx.modelRegistry.hasConfiguredAuth(chat)) return null;
 		return { kind: "chat", model: chat };
+	}
+
+	/** Try an exact lookup before splitting ":thinking" (pi >= 1.11 model-resolver
+	 *  order), so colon-bearing model IDs such as ":BF16" or literal ":low" resolve
+	 *  without spurious warnings or truncation. */
+	function resolveSpecWithThinking(
+		ctx: ExtensionContext,
+		raw: string,
+		layer: "classifier" | "fallback",
+		warnOnce: (msg: string) => void,
+	): { spec: ResolvedSpec | null; specPart: string; thinking: ThinkingLevel } {
+		const exact = findSpecModel(ctx, raw, null, layer);
+		if (exact) return { spec: exact, specPart: raw, thinking: "off" };
+		const { specPart, level } = parseModelSpec(raw, warnOnce);
+		const thinking = (level ?? "off") as ThinkingLevel;
+		if (specPart !== raw) {
+			const stripped = findSpecModel(ctx, specPart, level, layer);
+			if (stripped) return { spec: stripped, specPart, thinking };
+		}
+		return { spec: null, specPart, thinking };
 	}
 
 	/** #81 (0.13, ADR-0005): floor-inert — the confidence floor binds to native
@@ -3330,21 +3430,20 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 			(pi.getFlag("auto-mode-model") as string | undefined) ?? process.env.PI_AUTO_MODE_MODEL ?? state.userRules.classifierModel;
 		let thinking: ThinkingLevel = "off";
 		if (raw) {
-			const { specPart, level } = parseModelSpec(raw, (msg) => {
+			const resolved = resolveSpecWithThinking(ctx, raw, "classifier", (msg) => {
 				if (warnedClassifierModel) return;
 				warnedClassifierModel = true;
 				ctx.ui.notify(msg, "warning");
 			});
-			thinking = (level ?? "off") as ThinkingLevel;
-			const spec = findSpecModel(ctx, specPart, level, "classifier");
-			if (spec) {
-				warnFloorInert(ctx, spec);
-				return { ...spec, thinking };
+			thinking = resolved.thinking;
+			if (resolved.spec) {
+				warnFloorInert(ctx, resolved.spec);
+				return { ...resolved.spec, thinking };
 			}
 			if (!warnedClassifierModel) {
 				warnedClassifierModel = true; // 每会话仅警告一次,避免逐调用刷屏
 				ctx.ui.notify(
-					unavailableNotice("classifier model", raw, specPart, "; falling back to session model (self-reflection)"),
+					unavailableNotice("classifier model", raw, resolved.specPart, "; falling back to session model (self-reflection)", ctx),
 					"warning",
 				);
 			}
@@ -3369,18 +3468,16 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	function resolveFallbackClassifier(ctx: ExtensionContext): ResolvedLayer | null {
 		const raw = state.userRules.classifierFallbackModel;
 		if (!raw) return null;
-		const { specPart, level } = parseModelSpec(raw, (msg) => {
+		const resolved = resolveSpecWithThinking(ctx, raw, "fallback", (msg) => {
 			if (warnedFallbackSuffix) return;
 			warnedFallbackSuffix = true;
 			ctx.ui.notify(msg, "warning");
 		});
-		const thinking = (level ?? "off") as ThinkingLevel;
-		const spec = findSpecModel(ctx, specPart, level, "fallback");
-		if (spec) return { ...spec, thinking };
+		if (resolved.spec) return { ...resolved.spec, thinking: resolved.thinking };
 		if (!warnedFallbackModel) {
 			warnedFallbackModel = true; // one warning per session
 			ctx.ui.notify(
-				unavailableNotice("fallback model", raw, specPart, " — classifierFallbackModel inactive this session"),
+				unavailableNotice("fallback model", raw, resolved.specPart, " — classifierFallbackModel inactive this session", ctx),
 				"warning",
 			);
 		}
@@ -3415,6 +3512,7 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 				const choice = await ctx.ui.select(
 					"🛡️ pi-verdict: PROTECTED CONFIG CHANGED",
 					[CONFIG_ACCEPT_CHOICE, CONFIG_DECLINE_CHOICE],
+					{ blockedKind: "permission" },
 				);
 				if (choice === CONFIG_ACCEPT_CHOICE) {
 					integrity.rebaseline(); // 重建基线

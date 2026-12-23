@@ -58,11 +58,11 @@ pi --extension ./extensions/pi-verdict.ts
 
 ```
 
-Requires pi ≥ 0.99. Works in interactive and non-interactive (`-p`/json/rpc) sessions; in non-interactive modes `ask` degrades to `deny`.
+Requires pi ≥ 1.11. Works in interactive, RPC (`hasUI=true`, emitting `blockedKind: "permission"` on confirmation and config-tamper dialogs), and headless (`-p`/`json`, where `ask` degrades to `deny`) sessions.
 
 ### Hosts
 
-pi-verdict 0.13+ requires **pi ≥ 0.99** and runs on pi only (native classifier support, [ADR-0005](docs/adr/0005-native-classifier-migration.md)). Older hosts — pi < 0.99 and [oh-my-pi](https://github.com/can1357/oh-my-pi) (omp) — keep using the **0.12.x** line from npm (old hosts run old extensions). The 0.12 line still self-anchors to whichever agent tree it is installed in and follows the extension copy's own location on dual-install machines; its classifier completion falls back to the pi-ai compat API on omp 18 (still fail-closed). Details: [docs/configuration.md](docs/configuration.md#host-notes-pi-and-oh-my-pi).
+pi-verdict 0.18+ requires **pi ≥ 1.11.0** and runs on pi only (literal-first `write` / `readCandidates` path parity + native classifier support, [ADR-0005](docs/adr/0005-native-classifier-migration.md)). Older hosts map to older releases: **pi 0.99–1.10** keep **0.17.1**; **pi < 0.99** and [oh-my-pi](https://github.com/can1357/oh-my-pi) (omp) keep the **0.12.x** line from npm. The 0.12 line still self-anchors to whichever agent tree it is installed in and follows the extension copy's own location on dual-install machines; its classifier completion falls back to the pi-ai compat API on omp 18 (still fail-closed). Details: [docs/configuration.md](docs/configuration.md#host-notes-pi-and-oh-my-pi).
 
 | | pi | omp (0.12.x line) |
 |---|---|---|
@@ -124,7 +124,7 @@ pi-verdict 0.13+ requires **pi ≥ 0.99** and runs on pi only (native classifier
 
 - `allow`/`deny` are JS regex arrays; **`deny` wins over `allow`**, both beat the classifier
 - `denyPaths` are plain paths you declare **protected** — touches trigger a terminal ask you adjudicate (non-interactive → deny); the classifier never learns the paths themselves, only that they exist. `grep`/`find`/`ls` compare their whole **search scope**: an omitted `path` (pi's default: the current directory) or a parent directory of a declared path triggers the ask as well. A fresh install pre-fills a **starter list** (`~/.ssh/`, `~/.gnupg`, `~/.mc`, shell rc/profile files)
-- `ignoreTools` names uncovered tools (`todo`, `web_search`, MCP/custom tools) that skip adjudication — **allow with zero model calls**; entries naming covered tools (`bash`/`read`/`write`/`edit`/`grep`/`find`/`ls`/`powershell`) are inert: those stay governed by the deny floor and your allow/deny rules, and the self-protection layer always runs first. A fresh install pre-fills a **starter list** (`todo`, `ask_user_question`, `memory_write`, `memory_search` — observed harmless across the 1265-verdict production audit). Caveat: an exempted tool loses the classifier's `denyPaths` existence-hint vigilance (uncovered tools never hit the path extractor anyway); MCP tool names are normalized before matching — see [codemode & MCP](#pi-099-codemode--mcp-indirect-calls-are-still-gated)
+- `ignoreTools` names uncovered tools (`todo`, `web_search`, MCP/custom tools) that skip adjudication — **allow with zero model calls**; entries naming covered tools (`bash`/`read`/`write`/`edit`/`grep`/`find`/`ls`/`powershell`) are inert: those stay governed by the deny floor and your allow/deny rules, and the self-protection layer always runs first. A fresh install pre-fills a **starter list** (`todo`, `ask_user_question`, `memory_write`, `memory_search` — observed harmless across the 1265-verdict production audit). Caveat: an exempted tool loses the classifier's `denyPaths` existence-hint vigilance (uncovered tools never hit the path extractor anyway); MCP tool names are normalized before matching — see [codemode & MCP](#pi-111-codemode--mcp-indirect-calls-are-still-gated)
 - `builtinDenyFloor: false` turns off the built-in danger/path floor (your risk; the self-protection layer below always stays on)
 - `classifierModel` pins the classifier model, e.g. `"zai/glm-5.3-flash:low"` (thinking suffix supported; default: session model with thinking off)
 - `classifierModel: "typesafe/jev-latest"` opts into the **native jev classifier** — one structured `classify()` call per gray-zone verdict via pi's built-in classifier catalog (TypeSafe direct, or Jev on OpenRouter/OpenCode/Cloudflare/Vercel); see [ADR-0005](docs/adr/0005-native-classifier-migration.md)
@@ -152,33 +152,34 @@ No built-in allowlist — every "always allow" claim is yours ([why](docs/config
 
 ### Native jev classifier ([ADR-0005](docs/adr/0005-native-classifier-migration.md))
 
-1. Install: `pi install npm:pi-verdict` (v0.13+; pi ≥ 0.99 required — older hosts keep 0.12.x)
-2. Ensure a credential for one of the built-in Jev transports:
+1. Install: `pi install npm:pi-verdict` (v0.18+; pi ≥ 1.11.0 required — pi 0.99–1.10 keep 0.17.1, older hosts keep 0.12.x)
+2. Ensure a credential for one of the built-in Jev transports (or configure a custom `type: "classifier"` model in `models.json`, e.g. local `pi-decision`):
    - **TypeSafe direct** (`typesafe/jev-latest`): `export TYPESAFE_API_KEY=apikey_...` (self-service at console.typesafe.ai)
    - **OpenRouter** (`openrouter/~typesafe/jev-latest`, `openrouter/typesafe/jev-1.13`): `/login openrouter` inside pi, or `export OPENROUTER_API_KEY=sk-or-v1...`
-   - also served on OpenCode Zen, Cloudflare Workers AI, and Vercel AI Gateway with each provider's login; llama.cpp chat models double as free local classifiers (`model.type: "classifier"` siblings)
+   - also served on OpenCode Zen, Cloudflare Workers AI, and Vercel AI Gateway with each provider's login; llama.cpp chat models and custom `models.json` `type: "classifier"` entries act as local classifiers
 3. Point the classifier at jev (applies to new sessions)
    - persistent: edit `~/.pi/agent/config/pi-verdict.json` outside pi and set `{ "classifierModel": "typesafe/jev-latest" }`
    - or try it once: `PI_AUTO_MODE_MODEL=typesafe/jev-latest pi`
 
 **Notes**:
 - Verdicts are structured `classify()` answers (choice + probabilities + confidence); the reason line keeps the historical `jev:` probability breakdown (tag-free — the `<verdict>` prefix survives only in the audit record's rawResponse), other classifier APIs render `classifier:`
-- Classifier specs resolve through pi's classifier catalog first (`findOfType`), chat registry second; on same-id dual listings (llama.cpp) the native entry wins; thinking suffixes on a classifier spec warn once and drop (recorded `thinking: null`)
-- Custom endpoints: override the provider's `baseUrl` in models.json (the 0.12 `PI_VERDICT_JEV_URL` escape hatch is gone, as is `PI_VERDICT_JEV_TRANSPORT` — transport choice is now the spec itself)
+- Classifier specs resolve through pi's classifier catalog first (`findOfType`), chat registry second, matching registered provider IDs longest-first (supports slash-bearing provider IDs) and trying an exact lookup before splitting `:thinking` (supports colon-bearing model IDs such as `:BF16` or literal `:low`); on same-id dual listings (llama.cpp) the native entry wins; thinking suffixes on a classifier spec warn once and drop (recorded `thinking: null`)
+- If an explicit `classifierModel` fails to resolve, the gate warns once and falls back to the session chat model (making `classifierMinConfidence` inert until a native classifier resolves)
+- Custom endpoints: override the provider's `baseUrl` or add a `type: "classifier"` entry in `models.json` (the 0.12 `PI_VERDICT_JEV_URL` escape hatch is gone, as is `PI_VERDICT_JEV_TRANSPORT` — transport choice is now the spec itself)
 - Carried-over limit: the denyPaths existence hint still does not reach classifier-typed models ([ADR-0005](docs/adr/0005-native-classifier-migration.md)); on the TypeSafe direct transport per-call cost shows $0 (its API does not report it)
 
 jev's calibrated confidence is exactly what the confidence floor keys on — pair it with a second layer (`"classifierMinConfidence", "classifierFallbackModel"`) so its low-confidence calls go to a deeper model instead of standing ([ADR-0004](docs/adr/0004-classifier-fallback-cascade.md)).
 
-### pi 0.99 codemode & MCP: indirect calls are still gated
+### pi 1.11 codemode & MCP: indirect calls are still gated
 
-pi 0.99 can run model-written JavaScript in a QuickJS sandbox (`codemode`) that calls pi's tools, and MCP servers register tools as `mcp__<server>__<tool>`. Neither surface bypasses this gate:
+pi can run model-written JavaScript in a QuickJS sandbox (`codemode`) that calls pi's tools, and MCP servers register tools as `mcp__<server>__<tool>`. Neither surface bypasses this gate:
 
 - **Nested calls are gated exactly like direct ones** — pi routes every tool call a codemode script makes through the same `tool_call` pipeline (tagged `parentToolCallId`, ids `<parent>/<n>`); a blocked call returns as an error to the script, which the model sees
 - **MCP tools land in the gray zone** — the rule layer covers the built-in command/file tools only; each `mcp__*` call is classified, fail-closed included
 - **`ignoreTools` and MCP names**: tool names are normalized — every character outside `[A-Za-z0-9_]` becomes `_` (`mcp__dev-radius__x` → `mcp__dev_radius__x`); exemption entries must use the normalized form
 - **Cost amplification**: one script may issue up to 256 nested calls; gray-zone calls classify one by one, so a slow LLM classifier multiplies per-call latency
 - **Exposure boundary**: adding an MCP server auto-enables codemode, and `pi --no-extensions -e builtin:mcp` runs MCP tools with no extensions loaded — i.e. without this gate. The gate is itself an extension, so it cannot be active in a session that loads none; the boundary is inherent to pi's extension model, stated here rather than papered over
-- **Batch latency is configurable** ([ADR-0006](docs/adr/0006-codemode-nested-calls-policy.md)): every nested call adjudicates individually and gray-zone adjudication is serial (~350ms/call measured), so large script batches pay real latency. `"codemodeNestedCalls": "rules-only"` opts nested calls into the deterministic layers only (rules, floor, self-protection, denyPaths + ask) — the gray zone passes; the trade-off is that rule-passing actions the classifier would have caught (e.g. a nested `bash head ~/.ssh/config` without a denyPaths declaration) pass too. Audit records carry `toolCallId`/`parentToolCallId` either way
+- **`codemodeNestedCalls: "rules-only"` removed in 0.18.0** ([ADR-0006](docs/adr/0006-codemode-nested-calls-policy.md) amendment): nested calls always run the full gate. A legacy `codemodeNestedCalls` key in `pi-verdict.json` is ignored with a one-shot `session_start` warning; use `ignoreTools` and `allow` rules for intentional exemptions. Audit records keep `toolCallId`/`parentToolCallId` attribution
 
 ### Self-protection (the gate guards itself — [ADR-0001](docs/adr/0001-self-protection-layer.md))
 
@@ -230,18 +231,18 @@ tool_call
   │       claim is yours to make (the one built-in allow is pi's own
   │       subagent-artifacts subtree, headless-only, ADR-0008)
   │
-  ├─ 2. Gray zone → nested-call policy, then model classifier
-  │     ├─ nested call (codemode) + codemodeNestedCalls=rules-only → pass;
-  │     │   deterministic layers above already ran (ADR-0006)
-  │     ├─ gate (default, or a direct call) → classifier: native classify()
-  │     │   (choice + probabilities + confidence; tag-free reason, full contract
-  │     │   line in the audit rawResponse) or, on the chat path (session-model
-  │     │   self-reflection), <verdict>…</verdict> prefix-anchored free text
+  ├─ 2. Gray zone → model classifier
+  │     └─ all calls (direct and nested; codemodeNestedCalls=rules-only
+  │         removed in 0.18.0, ADR-0006 amendment) → classifier: native
+  │         classify() (choice + probabilities + confidence; tag-free reason,
+  │         full contract line in the audit rawResponse) or, on the chat path
+  │         (session-model self-reflection), <verdict>…</verdict> prefix-anchored
+  │         free text
   │
   └─ 3. Three-state adjudication
         ├─ allow → pass
         ├─ deny  → block, reason returned to the agent
-        └─ ask   → human confirm; non-interactive modes degrade to deny
+        └─ ask   → human confirm (blockedKind: "permission"); headless modes degrade to deny
 
 ```
 
@@ -262,7 +263,7 @@ Design decisions here are settled by measurement, and the lab notes ship with th
 ## Status & limitations
 
 - no built-in allowlist on user surfaces by design (see the [bypass writeup](research/rule-layer-security-audit.md); the one built-in allow is pi's own subagent-artifacts subtree, headless-only, [ADR-0008](docs/adr/0008-agentdir-sessions-write-exemption.md)); with an empty `allow` config most commands go to the classifier — point `--auto-mode-model` at a fast model if per-call latency matters
-- the path sensitivity floor (S0-S5) applies to file tools (with host-parity normalization for `@` prefixes, `file://` URLs, and Unicode spaces) and bash file operands: `cat ~/.ssh/id_rsa` and `read ~/.ssh/id_rsa` both deny at S0. Project-local executable entry points (`.git/hooks|config|modules`, `.gitmodules`, `.pi/extensions`, `.pi/npm`, `.pi/settings.json`) deny at S3 on write. Bash operand extraction splits unquoted `|`/`&`/`;`/newlines, strips quotes, unwraps common prefixes (`env`, `command`, `nice`, `nohup`, `time`, `exec`, `timeout`), checks `<` redirections and `-f`/`--file` targets, and skips valued grep/jq/head/tail flags (`rg -g "*.ts" credentials src/` is not denied). Honest residual: readers buried inside a heredoc body (`bash <<EOF`), behind `xargs`, or dynamically constructed still fall to the classifier
+- the path sensitivity floor (S0-S5) applies to file tools (aligned with `pi ≥ 1.11.0`: literal `write` paths with no `@` strip or Unicode-space folding; `readCandidates` spellings and segment-wise `file://` URL variants on `read`/`edit`/`grep`/`find`/`ls`) and bash file operands: `cat ~/.ssh/id_rsa` and `read ~/.ssh/id_rsa` both deny at S0. Project-local executable entry points (`.git/hooks|config|modules`, `.gitmodules`, `.pi/extensions`, `.pi/npm`, `.pi/settings.json`) deny at S3 on write. Bash operand extraction splits unquoted `|`/`&`/`;`/newlines, strips quotes, unwraps common prefixes (`env`, `command`, `nice`, `nohup`, `time`, `exec`, `timeout`), checks `<` redirections and `-f`/`--file` targets, and skips valued grep/jq/head/tail flags (`rg -g "*.ts" credentials src/` is not denied). Honest residual: readers buried inside a heredoc body (`bash <<EOF`), behind `xargs`, or dynamically constructed still fall to the classifier
 - for the scope tools (`grep`/`find`/`ls`) the S0 floor binds the **search subtree**, not just the named root: a call whose scope covers S0 material (e.g. a `.env` in the cwd of an omitted-path grep) is floor-denied. The subtree scan is bounded (BFS, depth <= 8, <= 500 entries, `node_modules`/`.git` skipped, symlinks not followed); hitting the depth or entry bound fails closed to `gray` (classifier adjudication) rather than rule-allowing
 - MCP and custom tools: the self-protection layer iteratively scans every string value across nested objects and arrays against the protected sets (verdicts records with ancestor-subtree matching, gate files, and embedded path/URI tokens) and denies on a hit; `ignoreTools` cannot weaken it (layer 0 precedes every exemption)
 - on Windows the built-in floor covers bash-shaped patterns only — PowerShell-native dangerous commands (`Remove-Item -Recurse -Force`, `Invoke-Expression`, `Set-ExecutionPolicy`, …) rely on the classifier (fail-closed)
@@ -274,6 +275,8 @@ Design decisions here are settled by measurement, and the lab notes ship with th
 - `denyPaths` bash tokens contain no spaces: a *declared* path containing spaces cannot be spelled in a bash command in a way the extractor sees — `cat "/path with space/x"` splits into two tokens and never hits (file tools still hit, their path is not tokenized). A glob covering the final segment of a base (`cat /proj/pers*` against `denyPaths: ["/proj/personal"]`) also misses — the base's own name never appears literally. A recursive search issued from a shell misses in both spellings — no path argument (defaults to the cwd, e.g. a bare `rg foo`) or a parent-directory argument (`rg foo <parent-of-a-declared-path>`): an argument-less command contributes no token at all and bash tokens otherwise compare one-directionally, while the file tools' bidirectional subtree compare covers the same shapes issued through `grep`/`find`/`ls`. All three holes fall back to the classifier's existence hint, alongside substitution/base64 above
 - self-protection bash matching is substring regex — obfuscatable; the tamper-detection backstop catches within-session bypasses, but a cross-session baseline (hash + change confirmation at startup, incl. upgrade UX) is phase 2 per [ADR-0001](docs/adr/0001-self-protection-layer.md)
 - dev checkouts (running the extension from a repo, not `<agentDir>/extensions/`) are not self-protected — the installed copy the *next* normal session loads is only covered by its own sessions' gate
+- failed `npm:` package installs on `pi ≥ 1.5.0` emit a startup warning and continue ungated — use an external launcher check if you need fail-closed installation
+- in-process multi-extension trust boundary: extensions share process privileges and `tool_call` load order, so input mutation by an earlier extension or overrides by a later extension are outside this extension's threat model
 
 **verdict is not a sandbox.** It runs inside the pi process and adjudicates tool calls; it does not contain malicious code, protect against a compromised process, or guard manual `!` shell escapes. For isolation, use an OS-level sandbox.
 
@@ -285,6 +288,7 @@ The name: the three-state **verdict** is the core concept. The UX keeps `/automo
 bun install
 bun run typecheck
 bun test          # offline stub tests: self-protection, tamper detection, deny floor, user rules, denyPaths, bypass regression, classifier retry, commands, toggle shortcut
+bun run test:compat # PR-level real-host smoke suite against installed pi (>= 1.11.0)
 ```
 
 Issue tracker and decision records live in the GitHub issues ("map" issue #1 indexes them).

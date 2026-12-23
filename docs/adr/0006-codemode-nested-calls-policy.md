@@ -19,3 +19,13 @@ pi-verdict 0.14 adds `codemodeNestedCalls` (default `"gate"` = unchanged identit
 
 - **The honest cost of rules-only**: rule-passing actions the classifier would have caught now pass — e.g. a nested `bash head ~/.ssh/config` (live-fire record: the jev+fallback layer denied it) passes unless `~/.ssh` is a denyPaths declaration, in which case bash token extraction still asks. Deterministic coverage beyond the floor is denyPaths-declaration-dependent; the configuration docs state this.
 - Gate stays the default; direct calls are byte-identical under both modes; PR #89's baseline tests pin the identity.
+
+## Amendment (0.18.0, 2026-12-23)
+
+status: superseded (nested `"rules-only"` exemption removed)
+
+`"rules-only"` is removed in `pi-verdict` `0.18.0`. Audit verification against real `pi` `1.11.0` confirmed that keying the exemption solely on `parentToolCallId !== undefined` exempted arbitrary non-`codemode` nested callers as well, and neither narrowing to direct `codemode` children nor exempting the whole call tree preserves an acceptable security boundary when `bash` or file writes run through nested scripts.
+
+- Every nested call now runs the full adjudication pipeline (self-protection, deny floor, user rules, `denyPaths`, and classifier + confidence cascade) identically to direct calls.
+- Any legacy `codemodeNestedCalls` key in `pi-verdict.json` (`"rules-only"`, `"gate"`, or invalid) is ignored and surfaces a one-shot `session_start` warning directing users to `ignoreTools` and `allow` rules.
+- `toolCallId` and `parentToolCallId` audit attribution is retained; the `policy: "rules-only"` marker and `source: "rule"` audit source are removed.

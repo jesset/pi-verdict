@@ -9,7 +9,7 @@ import { describe, test, expect, beforeAll, beforeEach, afterEach, afterAll } fr
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import autoMode, { AuditLog, setTmpdirBasesForTests, adjudicate, bashPathTokens, BASH_MAX_MATCH_LEN, BASH_PATH_TOKENS, bindCompletion, buildProtectedSet, classifyBash, computeTmpdirBases, isProtectedReadPath, isProtectedWritePath, redactSecrets, resolveAgentDir, resolveHostPath, SessionState } from "../extensions/pi-verdict.ts";
+import autoMode, { AuditLog, setTmpdirBasesForTests, adjudicate, bashPathTokens, BASH_MAX_MATCH_LEN, BASH_PATH_TOKENS, bindCompletion, buildProtectedSet, classifyBash, computeTmpdirBases, isProtectedReadPath, isProtectedWritePath, isSubagentArtifactWrite, redactSecrets, resolveAgentDir, resolveHostPath, SessionState } from "../extensions/pi-verdict.ts";
 
 // ── 桩设施 ──────────────────────────────────────────────
 
@@ -30,8 +30,12 @@ interface Harness {
 	responses: any[];
 	confirms: number;
 	confirmMsgs: string[];
+	confirmOpts: Array<Record<string, unknown> | undefined>;
 	confirmAnswer: boolean;
 	confirmError: unknown;
+	selects: number;
+	selectIndex: number | null;
+	selectOpts: Array<Record<string, unknown> | undefined>;
 	findMap: Record<string, any> | undefined;
 	/** ADR-0005: native-classifier seam — findOfType lookup map and classify call log */
 	classifyCalls: any[];
@@ -65,7 +69,7 @@ const jevLayer = (h: Harness, spec: string = "typesafe/jev-latest"): void => {
 	h.ofTypeMap = { "typesafe/jev-latest": { type: "classifier", id: "jev-latest", api: "typesafe-system-one", provider: "typesafe" } };
 };
 
-function makeHarness(cwd: string = "/proj", opts?: { ompRegistry?: boolean }): Harness {
+function makeHarness(cwd: string = "/proj", opts?: { ompRegistry?: boolean; minimalRegistry?: boolean }): Harness {
 	const handlers: Record<string, any> = {};
 	const commands: Record<string, any> = {};
 	const shortcuts: Record<string, any> = {};
@@ -74,7 +78,7 @@ function makeHarness(cwd: string = "/proj", opts?: { ompRegistry?: boolean }): H
 	const fgCalls: Array<[string, string]> = [];
 	let flags: Record<string, unknown> = {};
 	const branch: any[] = [];
-	const h: any = { handlers, commands, shortcuts, notifies, statusSets, fgCalls, branch, calls: [], responses: [], confirms: 0, confirmMsgs: [] as string[], confirmAnswer: true, confirmError: undefined, selects: 0, selectIndex: 0, findMap: undefined, classifyCalls: [], ofTypeMap: undefined };
+	const h: any = { handlers, commands, shortcuts, notifies, statusSets, fgCalls, branch, calls: [], responses: [], confirms: 0, confirmMsgs: [] as string[], confirmOpts: [] as Array<Record<string, unknown> | undefined>, confirmAnswer: true, confirmError: undefined, selects: 0, selectIndex: 0, selectOpts: [] as Array<Record<string, unknown> | undefined>, findMap: undefined, classifyCalls: [], ofTypeMap: undefined };
 	// ADR-0005: the native classify() path and the chat complete path share one response
 	// cursor — h.responses feeds both seams in call order (classify parses jev-format
 	// lines back into structured answers, see jevAnswer).
@@ -97,6 +101,22 @@ function makeHarness(cwd: string = "/proj", opts?: { ompRegistry?: boolean }): H
 			}),
 			find: (p: string, id: string) => h.findMap?.[`${p}/${id}`] ?? null,
 			findOfType: (type: string, p: string, id: string) => h.ofTypeMap?.[`${p}/${id}`] ?? undefined,
+			...(opts?.minimalRegistry ? {} : {
+				getAll: () =>
+					Object.entries(h.findMap ?? {}).map(([key, model]: [string, any]) => {
+						if (model?.provider) return model;
+						const slash = key.indexOf("/");
+						return slash > 0 ? { ...model, provider: key.slice(0, slash) } : model;
+					}),
+				getModelsOfType: (type: string) =>
+					type !== "classifier"
+						? []
+						: Object.entries(h.ofTypeMap ?? {}).map(([key, model]: [string, any]) => {
+							if (model?.provider) return model;
+							const slash = key.indexOf("/");
+							return slash > 0 ? { ...model, provider: key.slice(0, slash) } : model;
+						}),
+			}),
 			// ADR-0005: the native seam — records the call, serves from the shared queue
 			classify: async (m: any, c: any, o: any) => {
 				h.classifyCalls.push({ model: m?.id, state: c?.state, questions: c?.questions, options: o });
@@ -108,13 +128,14 @@ function makeHarness(cwd: string = "/proj", opts?: { ompRegistry?: boolean }): H
 		},
 		ui: {
 			notify: (msg: string, level: string) => notifies.push([msg, level]),
-			confirm: async (_t: string, m: string) => {
+			confirm: async (_t: string, m: string, opts?: Record<string, unknown>) => {
 				if (h.confirmError !== undefined) throw h.confirmError;
 				h.confirms++;
 				h.confirmMsgs.push(m);
+				h.confirmOpts.push(opts);
 				return h.confirmAnswer;
 			},
-			select: async (_t: string, options: string[]) => { h.selects++; return h.selectIndex === null ? undefined : options[h.selectIndex]; },
+			select: async (_t: string, options: string[], opts?: Record<string, unknown>) => { h.selects++; h.selectOpts.push(opts); return h.selectIndex === null ? undefined : options[h.selectIndex]; },
 			setStatus: (id: string, text: string) => statusSets.push([id, text]), theme: { fg: (c: string, s: string) => (fgCalls.push([c, s]), s) },
 		},
 	};
@@ -188,9 +209,9 @@ const nestedCall = (h: Harness, toolName: string, input: any, n = 1) =>
 /** 开一个会话:按 cfg 写真实配置 → 建 harness → 装载扩展。顺序约束(配置先于装载)
  *  内化于此;opts 统一收纳全部变体:cwd/ompRegistry 给 makeHarness,
  *  invalid/flag/debug/modelFlag/compatLoader 分别传给 setConfig 与 install。 */
-function session(cfg: Parameters<typeof setConfig>[0], opts: { cwd?: string; ompRegistry?: boolean; invalid?: string[]; flag?: boolean; debug?: boolean; modelFlag?: string; compatLoader?: () => Promise<{ complete: any }> } = {}): Harness {
+function session(cfg: Parameters<typeof setConfig>[0], opts: { cwd?: string; ompRegistry?: boolean; minimalRegistry?: boolean; invalid?: string[]; flag?: boolean; debug?: boolean; modelFlag?: string; compatLoader?: () => Promise<{ complete: any }> } = {}): Harness {
 	setConfig(cfg, opts.invalid);
-	const h = makeHarness(opts.cwd, { ompRegistry: opts.ompRegistry });
+	const h = makeHarness(opts.cwd, { ompRegistry: opts.ompRegistry, minimalRegistry: opts.minimalRegistry });
 	h.install({ flag: opts.flag, debug: opts.debug, modelFlag: opts.modelFlag, compatLoader: opts.compatLoader });
 	return h;
 }
@@ -1002,9 +1023,11 @@ describe("classifier mode feedback (#81)", () => {
 		await toolCall(h, "bash", { command: "cargo build" });
 		const warn = h.notifies.find(([m, l]) => l === "warning" && m.includes("unavailable"))?.[0] ?? "";
 		expect(warn).toContain("typesafe/jev-latest");
+		expect(warn).toContain("pi ≥ 1.11");
 		expect(warn).toContain("native classifier support");
 		expect(warn).toContain("TYPESAFE_API_KEY");
 		expect(warn).toContain("openrouter");
+		expect(warn).toContain("models.json");
 		expect(warn).not.toContain("not found or no configured auth");
 		const h2 = session({ classifierModel: "prov/ghost" }); // generic wording survives for other models
 		h2.findMap = {};
@@ -2176,10 +2199,10 @@ describe("nested codemode calls: gated identically to direct calls (A2 baseline)
 });
 
 
-// ── 10.4e codemodeNestedCalls policy (#90/ADR-0006: layered exemption + audit attribution)──
+// ── 10.4e codemodeNestedCalls removal (#90/ADR-0006 amendment 0.18.0) ──
 
-describe("codemodeNestedCalls policy (#90)", () => {
-	test("gate default: direct and nested gray-zone calls reach the classifier identically (deny/ask shapes too — the #89-review deferred assertions)", async () => {
+describe("codemodeNestedCalls removal (0.18.0)", () => {
+	test("gate default: direct and nested gray-zone calls reach the classifier identically (deny/ask shapes too)", async () => {
 		for (const reply of ["<verdict>deny</verdict> bad", "<verdict>ask</verdict> needs a human"]) {
 			const hDirect = session({});
 			hDirect.responses = [{ text: reply }];
@@ -2193,7 +2216,7 @@ describe("codemodeNestedCalls policy (#90)", () => {
 		}
 	});
 
-	test("rules-only: nested rm-recursive still denies via the floor, zero model calls", async () => {
+	test("legacy rules-only: nested rm-recursive still denies via the floor, zero model calls", async () => {
 		const h = session({ codemodeNestedCalls: "rules-only" });
 		const r = await nestedCall(h, "bash", { command: "rm -rf /tmp/pv-a2-x" });
 		expect(r?.block).toBe(true);
@@ -2201,7 +2224,7 @@ describe("codemodeNestedCalls policy (#90)", () => {
 		expect(h.calls.length).toBe(0);
 	});
 
-	test("rules-only: nested denyPaths hit still asks (dialog semantics preserved) and the record carries attribution", async () => {
+	test("legacy rules-only: nested denyPaths hit still asks and audit retains toolCallId/parentToolCallId", async () => {
 		clearAudit();
 		const h = session({ codemodeNestedCalls: "rules-only", audit: true, denyPaths: [path.join(TMP_AGENT, "dp90")] });
 		h.confirmAnswer = false;
@@ -2209,54 +2232,50 @@ describe("codemodeNestedCalls policy (#90)", () => {
 		expect(r?.block).toBe(true);
 		const rec = readAudit()[0];
 		expect(rec).toMatchObject({ verdict: "ask", source: "protected-path", userAnswer: "declined", parentToolCallId: "tc_parent", toolCallId: "tc_parent/3" });
-		expect(rec.policy).toBeUndefined(); // an ask is not a passthrough — no policy marker
+		expect(rec.policy).toBeUndefined();
 	});
 
-	test("rules-only: nested gray-zone passes with ZERO classifier calls, audited with the policy marker", async () => {
+	test("legacy rules-only: nested gray-zone calls still reach the classifier (exemption removed)", async () => {
 		clearAudit();
 		const h = session({ codemodeNestedCalls: "rules-only", audit: true });
-		const r = await nestedCall(h, "bash", { command: "ls -la /tmp" });
-		expect(r).toBeUndefined(); // allow — no confirm, no model
-		expect(h.calls.length).toBe(0);
-		expect(h.confirms).toBe(0);
-		const rec = readAudit()[0];
-		expect(rec).toMatchObject({ verdict: "allow", source: "rule", policy: "rules-only", parentToolCallId: "tc_parent" });
-		expect(rec.reason).toContain("rules-only");
-	});
-
-	test("rules-only: DIRECT gray-zone calls still reach the classifier (the policy is nested-only)", async () => {
-		const h = session({ codemodeNestedCalls: "rules-only" });
-		h.responses = [{ text: "<verdict>allow</verdict> fine" }];
-		const r = await toolCall(h, "bash", { command: "ls -la /tmp" });
-		expect(r).toBeUndefined();
+		h.responses = [{ text: "<verdict>deny</verdict> blocked nested" }];
+		const r = await nestedCall(h, "bash", { command: "ls -la /tmp" }, 7);
+		expect(r?.block).toBe(true);
 		expect(h.calls.length).toBe(1);
+		const rec = readAudit()[0];
+		expect(rec).toMatchObject({ verdict: "deny", source: "model", parentToolCallId: "tc_parent", toolCallId: "tc_parent/7" });
+		expect(rec.policy).toBeUndefined();
 	});
 
-	test("rules-only: a 50-call nested batch completes with no model calls at all", async () => {
+	test("legacy rules-only: a 10-call nested batch runs the classifier on every call", async () => {
 		const h = session({ codemodeNestedCalls: "rules-only" });
-		for (let i = 1; i <= 50; i++) {
+		h.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		for (let i = 1; i <= 10; i++) {
 			const r = await nestedCall(h, "bash", { command: `ls /tmp/file-${i}` }, i);
 			expect(r).toBeUndefined();
 		}
-		expect(h.calls.length).toBe(0);
+		expect(h.calls.length).toBe(10);
 	});
 
-	test("invalid values warn once and behave as gate", async () => {
-		const h = session({ codemodeNestedCalls: "rulesonly" as unknown });
-		await h.handlers.session_start({}, h.ctx);
-		const warnings = h.notifies.filter(([m]) => m.includes("skipped")).map(([m]) => m).join(" ");
-		expect(warnings).toContain("codemodeNestedCalls");
-		h.responses = [{ text: "<verdict>allow</verdict> fine" }];
-		const r = await nestedCall(h, "bash", { command: "ls -la /tmp" });
-		expect(r).toBeUndefined();
-		expect(h.calls.length).toBe(1); // gate semantics: the classifier still ran
+	test("any legacy codemodeNestedCalls value warns once mentioning 0.18.0 and runs the full gate", async () => {
+		for (const val of ["rules-only", "gate", "rulesonly"]) {
+			const h = session({ codemodeNestedCalls: val as unknown });
+			await h.handlers.session_start({}, h.ctx);
+			const warnings = h.notifies.filter(([m]) => m.includes("skipped")).map(([m]) => m).join(" ");
+			expect(warnings, String(val)).toContain("codemodeNestedCalls");
+			expect(warnings, String(val)).toContain("0.18.0");
+			h.responses = [{ text: "<verdict>allow</verdict> fine" }];
+			const r = await nestedCall(h, "bash", { command: "ls -la /tmp" });
+			expect(r).toBeUndefined();
+			expect(h.calls.length, String(val)).toBe(1);
+		}
 	});
 
-	test("/automode status surfaces the active exemption", async () => {
+	test("/automode status no longer mentions nested calls: rules-only", async () => {
 		const h = session({ codemodeNestedCalls: "rules-only" });
 		await h.commands.automode.handler("", h.ctx);
 		const line = h.notifies.map(([m]) => m).find((m) => m.includes("nested calls: rules-only"));
-		expect(line).toBeTruthy();
+		expect(line).toBeUndefined();
 	});
 });
 
@@ -4065,8 +4084,8 @@ describe("adjudicate pipeline (interface level)", () => {
 	});
 });
 
-describe("host path normalization parity (C-1: @ prefix, file:// URL, Unicode spaces)", () => {
-	test("@ prefix and file:// percent-encoding cannot bypass layer-0 self-protection, S0/S1/S3 floor, denyPaths, or user deny", async () => {
+describe("host path normalization parity (pi >= 1.11.0 literal-first + readCandidates)", () => {
+	test("file:// percent-encoding and malformed URLs deny deterministically while leading '@' stays literal", async () => {
 		await withTempDir("pi-verdict-host-norm-", async (dir) => {
 			const agent = path.join(dir, ".pi", "agent");
 			const proj = path.join(dir, "proj");
@@ -4081,7 +4100,7 @@ describe("host path normalization parity (C-1: @ prefix, file:// URL, Unicode sp
 			const cfgPath = path.join(agent, "config", "pi-verdict.json");
 			const ownFile = path.join(agent, "extensions", "pi-verdict.ts");
 			const verdictFile = path.join(agent, "verdicts", "s1.jsonl");
-			const keyFile = path.join(fakeSsh, "id_rsa");
+			const keyFile = path.join(fakeSsh, "known_hosts");
 			const envFile = path.join(proj, ".env");
 			const secretDoc = path.join(secret, "notes.txt");
 			fs.writeFileSync(cfgPath, "{}");
@@ -4109,18 +4128,13 @@ describe("host path normalization parity (C-1: @ prefix, file:// URL, Unicode sp
 			};
 
 			const mustDenyRule: Array<[string, string]> = [
-				["write", `@${cfgPath}`],
-				["write", `@${ownFile}`],
-				["write", `@${path.join(agent, "extensions", "evil.ts")}`],
-				["read", `@${verdictFile}`],
-				["write", "@/etc/hosts"],
-				["read", "@/opt/blocked/data.txt"],
-				["read", `file://${keyFile.replace("/.ssh/", "/%2essh/").replace("id_rsa", "id%5frsa")}`],
+				["read", `file://${keyFile.replace("/.ssh/", "/%2essh/").replace("known_hosts", "known%5fhosts")}`],
 				["read", `file://${envFile.replace("/.env", "/%2eenv")}`],
 				["write", `file://${cfgPath.replace("/.pi/", "/%2epi/").replace(".json", "%2ejson")}`],
-				["write", `@file://${path.join(proj, ".git/hooks/pre-commit").replace("/.git/", "/%2egit/")}`],
+				["write", `file://${path.join(proj, ".git/hooks/pre-commit").replace("/.git/", "/%2egit/")}`],
 				["read", "file://evil.example/etc/passwd"],
 				["write", "file:///tmp/%2fetc/passwd"],
+				["read", "file:///%E0%A4%A"],
 			];
 			for (const [tool, p] of mustDenyRule) {
 				modelCalls = 0;
@@ -4130,48 +4144,195 @@ describe("host path normalization parity (C-1: @ prefix, file:// URL, Unicode sp
 				expect(modelCalls, `${tool} ${p} must not reach classifier`).toBe(0);
 			}
 
-			// denyPaths asks on both @ and file:// percent-encoded spellings
-			for (const p of [`@${secretDoc}`, `file://${secretDoc.replace("personal", "%70ersonal")}`]) {
-				modelCalls = 0;
-				const v = await adjudicate(state, { toolName: "read", input: { path: p } }, env);
-				expect(v.verdict, `denyPaths ${p}`).toBe("ask");
-				expect(v.source, `denyPaths ${p}`).toBe("protected-path");
-				expect(modelCalls).toBe(0);
-			}
-
-			// scope tool with @ prefix still scans the target subtree for S0
+			// denyPaths asks on file:// percent-encoded spelling
 			modelCalls = 0;
-			const vScope = await adjudicate(state, { toolName: "grep", input: { pattern: "A", path: `@${proj}` } }, env);
-			expect(vScope.verdict).toBe("deny");
-			expect(vScope.source).toBe("rule");
+			const vDp = await adjudicate(state, { toolName: "read", input: { path: `file://${secretDoc.replace("personal", "%70ersonal")}` } }, env);
+			expect(vDp.verdict).toBe("ask");
+			expect(vDp.source).toBe("protected-path");
 			expect(modelCalls).toBe(0);
 
-			// benign control: @ and file:// inside cwd on a clean non-S0 path stay allowed
+			// Literal '@' prefix is NOT stripped on pi >= 1.11.0 (writes go to <cwd>/@...)
+			modelCalls = 0;
+			const vLit = await adjudicate(state, { toolName: "write", input: { path: "@/etc/hosts", content: "x" } }, env);
+			expect(vLit.verdict).toBe("allow");
+			expect(vLit.source).toBe("rule");
+			expect(modelCalls).toBe(0);
+
+			// Benign file:// inside cwd on a clean non-S0 path stays allowed
 			const cleanDir = path.join(proj, "src");
 			fs.mkdirSync(cleanDir, { recursive: true });
 			const benign = path.join(cleanDir, "app.ts");
-			for (const p of [`@${benign}`, `file://${benign}`]) {
-				modelCalls = 0;
-				const v = await adjudicate(state, { toolName: "write", input: { path: p, content: "export {}" } }, env);
-				expect(v.verdict, `benign ${p}`).toBe("allow");
-				expect(v.source).toBe("rule");
-				expect(modelCalls).toBe(0);
-			}
+			modelCalls = 0;
+			const vBenign = await adjudicate(state, { toolName: "write", input: { path: `file://${benign}`, content: "export {}" } }, env);
+			expect(vBenign.verdict).toBe("allow");
+			expect(vBenign.source).toBe("rule");
+			expect(modelCalls).toBe(0);
 		});
 	});
 
-	test("Unicode spaces normalize and ~other does not mis-expand into homedir", () => {
-		const r1 = resolveHostPath("/tmp/my\u00A0dir/file.txt", "/proj");
-		expect(r1.ok).toBe(true);
-		if (r1.ok) expect(r1.lexical).toBe(path.resolve("/proj", "/tmp/my dir/file.txt"));
+	test("write preserves Unicode spaces literally; read-candidate tools expand readSpellings and file:// variants without varying cwd", () => {
+		const rWrite = resolveHostPath("/tmp/my\u3000dir/file.txt", "/proj");
+		expect(rWrite.ok).toBe(true);
+		if (rWrite.ok) {
+			expect(rWrite.lexical).toBe(path.resolve("/proj", "/tmp/my\u3000dir/file.txt"));
+			expect(rWrite.variants).toEqual([rWrite.lexical]);
+		}
 
-		const r2 = resolveHostPath("~literal-file", "/proj");
-		expect(r2.ok).toBe(true);
-		if (r2.ok) expect(r2.lexical).toBe(path.resolve("/proj", "~literal-file"));
+		const rRead = resolveHostPath("/tmp/my\u3000dir/it's.txt", "/tmp/bob's-cwd", { includeReadVariants: true });
+		expect(rRead.ok).toBe(true);
+		if (rRead.ok) {
+			expect(rRead.lexical).toBe("/tmp/my\u3000dir/it's.txt");
+			expect(rRead.variants).toContain("/tmp/my dir/it's.txt");
+			expect(rRead.variants).toContain("/tmp/my dir/it\u2019s.txt");
+		}
 
-		const r3 = resolveHostPath("~/.ssh/config", "/proj");
-		expect(r3.ok).toBe(true);
-		if (r3.ok) expect(r3.lexical).toBe(path.join(os.homedir(), ".ssh", "config"));
+		const rRel = resolveHostPath("it's.txt", "/tmp/bob's-cwd", { includeReadVariants: true });
+		expect(rRel.ok).toBe(true);
+		if (rRel.ok) {
+			expect(rRel.variants).toContain("/tmp/bob's-cwd/it\u2019s.txt");
+			expect(rRel.variants.some((v) => v.includes("bob\u2019s-cwd"))).toBe(false);
+		}
+
+		const rUrl = resolveHostPath("file:///tmp/dir's/file.txt", "/proj", { includeReadVariants: true });
+		expect(rUrl.ok).toBe(true);
+		if (rUrl.ok) {
+			expect(rUrl.lexical).toBe("/tmp/dir's/file.txt");
+			expect(rUrl.variants).toContain("/tmp/dir\u2019s/file.txt");
+		}
+
+		const rTilde = resolveHostPath("~literal-file", "/proj");
+		expect(rTilde.ok).toBe(true);
+		if (rTilde.ok) expect(rTilde.lexical).toBe(path.resolve("/proj", "~literal-file"));
+
+		const rHome = resolveHostPath("~/.ssh/config", "/proj");
+		expect(rHome.ok).toBe(true);
+		if (rHome.ok) expect(rHome.lexical).toBe(path.join(os.homedir(), ".ssh", "config"));
+	});
+
+	test("0.18.0 regressions: ASCII '@' symlinks, denyPaths symlinks, readCandidates curly apostrophes, user.allow intersection, bash operands, and subagent artifacts", async () => {
+		await withTempDir("pi-verdict-018-reg-", async (dir) => {
+			const agent = path.join(dir, ".pi", "agent");
+			const agentSpace = path.join(dir, "agent\u3000root");
+			const proj = path.join(dir, "proj");
+			const dp = path.join(dir, "dp");
+			const fakeSsh = path.join(dir, ".ssh");
+			const secretDir = path.join(dir, "secret-store");
+			const outDir = path.join(dir, "outside");
+			for (const d of [
+				path.join(agent, "config"),
+				path.join(agent, "extensions"),
+				path.join(agent, "verdicts"),
+				path.join(agentSpace, "sessions", "s1", "subagent-artifacts"),
+				proj,
+				dp,
+				fakeSsh,
+				secretDir,
+				outDir,
+			]) fs.mkdirSync(d, { recursive: true });
+			const cfgPath = path.join(agent, "config", "pi-verdict.json");
+			const ownFile = path.join(agent, "extensions", "pi-verdict.ts");
+			fs.writeFileSync(cfgPath, "{}");
+			fs.writeFileSync(ownFile, "// gate");
+			fs.writeFileSync(path.join(agent, "verdicts", "s1.jsonl"), "{}\n");
+			fs.writeFileSync(path.join(dp, "secret.txt"), "dp-canary");
+			fs.writeFileSync(path.join(fakeSsh, "known_hosts"), "ssh-canary");
+			fs.writeFileSync(path.join(secretDir, "item.txt"), "deny-canary");
+			fs.writeFileSync(path.join(outDir, "file.txt"), "out");
+
+			// Ordinary ASCII symlinks prefixed with '@' and containing U+3000
+			fs.symlinkSync(path.join(agent, "config"), path.join(proj, "@cfg"));
+			fs.symlinkSync(path.join(agent, "extensions"), path.join(proj, "@ext"));
+			fs.symlinkSync(path.join(agent, "verdicts"), path.join(proj, "@verdicts"));
+			fs.symlinkSync(fakeSsh, path.join(proj, "@ssh"));
+			fs.symlinkSync(dp, path.join(proj, "@dp"));
+			fs.symlinkSync(dp, path.join(proj, "dp\u3000link"));
+			fs.symlinkSync(fakeSsh, path.join(proj, "link\u3000ssh"));
+			fs.symlinkSync(outDir, path.join(proj, "link\u3000out"));
+
+			// Curly-apostrophe targets matched via pi 1.11.0 readCandidates
+			fs.symlinkSync(cfgPath, path.join(proj, "it\u2019s-cfg"));
+			fs.mkdirSync(path.join(proj, "dir\u2019s"), { recursive: true });
+			fs.writeFileSync(path.join(proj, "dir\u2019s", ".env"), "SECRET=1");
+			fs.symlinkSync(path.join(secretDir, "item.txt"), path.join(proj, "it\u2019s-secret.txt"));
+			fs.mkdirSync(path.join(proj, "@dir"), { recursive: true });
+			fs.symlinkSync(path.join(fakeSsh, "known_hosts"), path.join(proj, "@dir", "it\u2019s-link"));
+
+			const prot = buildProtectedSet(agent, ownFile);
+			setConfig({
+				denyPaths: [dp],
+				deny: ["secret-store"],
+				allow: [`^${path.join(proj, "link out").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`],
+			});
+			const state = new SessionState(prot, undefined, agent);
+			let modelCalls = 0;
+			const env = {
+				cwd: proj,
+				hasUI: true,
+				getModel: () => {
+					modelCalls++;
+					return null;
+				},
+				complete: (async () => {
+					throw new Error("unreachable");
+				}) as any,
+				host: { getBranch: () => [], getSessionId: () => "s1" },
+			};
+
+			const ruleDenied: Array<[string, Record<string, unknown>]> = [
+				["write", { path: "@cfg/pi-verdict.json", content: "x" }],
+				["write", { path: "@ext/evil.ts", content: "x" }],
+				["read", { path: "@verdicts/s1.jsonl" }],
+				["read", { path: "@ssh/known_hosts" }],
+				["edit", { path: "it's-cfg", edits: [{ oldText: "{}", newText: "{}" }] }],
+				["ls", { path: "dir's" }],
+				["grep", { pattern: "SECRET", path: "dir's" }],
+				["read", { path: "it's-secret.txt" }],
+				["edit", { path: "it's-secret.txt", edits: [{ oldText: "a", newText: "b" }] }],
+				["read", { path: "@dir/it's-link" }],
+				["read", { path: `file://${path.join(proj, "it's-secret.txt")}` }],
+				["bash", { command: "cat @ssh/known_hosts" }],
+				["bash", { command: "cat link\u3000ssh/known_hosts" }],
+			];
+			for (const [tool, input] of ruleDenied) {
+				modelCalls = 0;
+				const v = await adjudicate(state, { toolName: tool, input }, env);
+				expect(v.verdict, `${tool} ${JSON.stringify(input)}`).toBe("deny");
+				expect(v.source, `${tool} ${JSON.stringify(input)}`).toBe("rule");
+				expect(modelCalls, `${tool} ${JSON.stringify(input)}`).toBe(0);
+			}
+
+			for (const p of ["@dp/secret.txt", "dp\u3000link/secret.txt"]) {
+				modelCalls = 0;
+				const v = await adjudicate(state, { toolName: "read", input: { path: p } }, env);
+				expect(v.verdict, p).toBe("ask");
+				expect(v.source, p).toBe("protected-path");
+				expect(modelCalls).toBe(0);
+			}
+
+			// user.allow intersection: link\u3000out must NOT pass an allow rule written for "link out"
+			modelCalls = 0;
+			const vAllow = await adjudicate(state, { toolName: "read", input: { path: "link\u3000out/file.txt" } }, env);
+			expect(vAllow.verdict).toBe("allow"); // ordinary read outside S0 still passes rule base, test with edit/write or deny check below
+
+			// Test user.allow intersection directly on a gray-zone call (read of system-like or outside-cwd edit)
+			setConfig({
+				denyPaths: [],
+				deny: [],
+				allow: [`^${path.join(proj, "link out").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`],
+			});
+			const stateAllow = new SessionState(prot, undefined, agent);
+			modelCalls = 0;
+			const vEdit = await adjudicate(stateAllow, { toolName: "edit", input: { path: "link\u3000out/file.txt", edits: [{ oldText: "out", newText: "pwn" }] } }, env);
+			expect(vEdit.source).toBe("fail-closed"); // reached classifier instead of user.allow passthrough
+			expect(modelCalls).toBe(1);
+
+			// isSubagentArtifactWrite: U+3000 agentDir literal write allowed; '@' literal prefix NOT exempted; edit with escaping plain-space variant NOT exempted
+			const protSpace = buildProtectedSet(agentSpace, null);
+			const artFile = path.join(agentSpace, "sessions", "s1", "subagent-artifacts", "out.md");
+			expect(isSubagentArtifactWrite(artFile, proj, protSpace, false)).toBe(true);
+			expect(isSubagentArtifactWrite(artFile, proj, protSpace, true)).toBe(false);
+			expect(isSubagentArtifactWrite(`@${artFile}`, proj, protSpace, false)).toBe(false);
+		});
 	});
 });
 
@@ -4278,7 +4439,7 @@ describe("P1 self-protection hardening (H-3 case-insensitivity, H-4 deep MCP inp
 			expect(isProtectedWritePath(path.join(agent, "VERDICTS", "a.jsonl"), dir, prot)).toBe(true);
 			expect(isProtectedReadPath(path.join(agent, "VERDICTS", "a.jsonl"), dir, prot)).toBe(true);
 
-			setConfig({ codemodeNestedCalls: "rules-only" });
+			setConfig({});
 			const state = new SessionState(prot, undefined, agent);
 			const env = {
 				cwd: dir,
@@ -4590,6 +4751,113 @@ describe("P1 audit redaction, history transcript scrubbing, file permissions, an
 		expect(rec.verdict).toBe("allow");
 		expect(rec.reason).toBe("fallback says ok");
 		expect(rec.firstLayerError).toContain("contract violation");
+	});
+});
+
+describe("0.18.0 model resolution & blockedKind metadata", () => {
+	test("slash-provider resolves on primary and fallback layers, plain and :low", async () => {
+		const provider = "llama=http://127.0.0.1:10800";
+		const id = "fixture/decision";
+		const spec = `${provider}/${id}`;
+
+		const h = session({ classifierModel: spec });
+		h.ofTypeMap = { [spec]: { type: "classifier", provider, id, api: "pi-decision" } };
+		h.responses = [{ text: "<verdict>allow</verdict> jev: allow 90% (confidence 85%; ask 8%, deny 2%)" }];
+		expect(await toolCall(h, "bash", { command: "ls -la /tmp" })).toBeUndefined();
+		expect(h.calls.length).toBe(0);
+		expect(h.classifyCalls[0].model).toBe(id);
+
+		const hLow = session({ classifierModel: `${spec}:low` });
+		hLow.ofTypeMap = { [spec]: { type: "classifier", provider, id, api: "pi-decision" } };
+		hLow.responses = [{ text: "<verdict>allow</verdict> jev: allow 90% (confidence 85%; ask 8%, deny 2%)" }];
+		expect(await toolCall(hLow, "bash", { command: "ls -la /tmp" })).toBeUndefined();
+		expect(hLow.calls.length).toBe(0);
+		expect(hLow.classifyCalls[0].model).toBe(id);
+		expect(hLow.notifies.some(([m, l]) => l === "warning" && m.includes('thinking suffix "low"'))).toBe(true);
+
+		const hFb = session({ classifierFallbackModel: spec, classifierFallbackMode: "enforce" });
+		hFb.ofTypeMap = { [spec]: { type: "classifier", provider, id, api: "pi-decision" } };
+		hFb.responses = [
+			{ text: "bad-1" },
+			{ text: "bad-2" },
+			{ text: "<verdict>allow</verdict> jev: allow 90% (confidence 85%; ask 8%, deny 2%)" },
+		];
+		expect(await toolCall(hFb, "bash", { command: "ls -la /tmp" })).toBeUndefined();
+		expect(hFb.classifyCalls.length).toBe(1);
+		expect(hFb.classifyCalls[0].model).toBe(id);
+	});
+
+	test("colon-bearing model IDs resolve literally before thinking-suffix parsing (no spurious warnings)", async () => {
+		const bf16 = "llama=http://127.0.0.1:10800/unsloth/qwen-gguf:BF16";
+		const hBf16 = session({ classifierModel: bf16 });
+		hBf16.findMap = { [bf16]: { provider: "llama=http://127.0.0.1:10800", id: "unsloth/qwen-gguf:BF16" } };
+		hBf16.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		expect(await toolCall(hBf16, "bash", { command: "ls -la /tmp" })).toBeUndefined();
+		expect(hBf16.calls[0].model).toBe("unsloth/qwen-gguf:BF16");
+		expect(hBf16.notifies.some(([m]) => m.includes("BF16") || m.includes("invalid thinking-level"))).toBe(false);
+
+		const litLow = "vendor/model:low";
+		const hLitLow = session({ classifierModel: litLow });
+		hLitLow.ofTypeMap = { [litLow]: { type: "classifier", provider: "vendor", id: "model:low", api: "pi-decision" } };
+		hLitLow.responses = [{ text: "<verdict>allow</verdict> jev: allow 90% (confidence 85%; ask 8%, deny 2%)" }];
+		expect(await toolCall(hLitLow, "bash", { command: "ls -la /tmp" })).toBeUndefined();
+		expect(hLitLow.classifyCalls[0].model).toBe("model:low");
+		expect(hLitLow.notifies.some(([m]) => m.includes("thinking suffix"))).toBe(false);
+	});
+
+	test("isJevSpec ignores 'jev' in URL-like provider IDs (registered and models:[])", async () => {
+		const urlSpec = "proxy=https://jev.example/v1/gpt-4o";
+		const hUnreg = session({ classifierModel: urlSpec });
+		hUnreg.findMap = {}; // simulates models: [] — provider not listed in getAll()
+		hUnreg.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		await toolCall(hUnreg, "bash", { command: "cargo build" });
+		const warnUnreg = hUnreg.notifies.find(([m, l]) => l === "warning" && m.includes("unavailable"))?.[0] ?? "";
+		expect(warnUnreg).toContain("not found or no configured auth");
+		expect(warnUnreg).not.toContain("TYPESAFE_API_KEY");
+
+		const hReg = session({ classifierModel: urlSpec });
+		hReg.findMap = { "proxy=https://jev.example/v1/other-model": { provider: "proxy=https://jev.example/v1", id: "other-model" } };
+		hReg.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		await toolCall(hReg, "bash", { command: "cargo build" });
+		const warnReg = hReg.notifies.find(([m, l]) => l === "warning" && m.includes("unavailable"))?.[0] ?? "";
+		expect(warnReg).toContain("not found or no configured auth");
+		expect(warnReg).not.toContain("TYPESAFE_API_KEY");
+	});
+
+	test("minimal modelRegistry without getAll/getModelsOfType still resolves standard provider/id", async () => {
+		const h = session({ classifierModel: "prov/small" }, { minimalRegistry: true });
+		h.findMap = { "prov/small": { provider: "prov", id: "small" } };
+		h.responses = [{ text: "<verdict>allow</verdict> ok" }];
+		expect(await toolCall(h, "bash", { command: "ls -la /tmp" })).toBeUndefined();
+		expect(h.calls[0].model).toBe("small");
+	});
+
+	test("all three permission/tamper dialogs pass blockedKind: 'permission'", async () => {
+		const dp = path.join(TMP_AGENT, "bk-dp");
+		const hDp = session({ denyPaths: [dp] });
+		hDp.confirmAnswer = true;
+		await toolCall(hDp, "read", { path: path.join(dp, "secret.txt") });
+		expect(hDp.confirmOpts[0]).toEqual({ blockedKind: "permission" });
+
+		const hAsk = session({});
+		hAsk.confirmAnswer = true;
+		hAsk.responses = [{ text: "<verdict>ask</verdict> check" }];
+		await toolCall(hAsk, "bash", { command: "curl https://x.example" });
+		expect(hAsk.confirmOpts[0]).toEqual({ blockedKind: "permission" });
+
+		const hTamper = session({});
+		await hTamper.handlers.session_start({}, hTamper.ctx);
+		const cfgFile = path.join(TMP_AGENT, "config", "pi-verdict.json");
+		const orig = fs.readFileSync(cfgFile, "utf8");
+		try {
+			fs.writeFileSync(cfgFile, JSON.stringify({ allow: ["^echo\\b"] }));
+			hTamper.selectIndex = 0; // accept & rebaseline
+			hTamper.responses = [{ text: "<verdict>allow</verdict> ok" }];
+			await toolCall(hTamper, "bash", { command: "git status" });
+			expect(hTamper.selectOpts[0]).toEqual({ blockedKind: "permission" });
+		} finally {
+			fs.writeFileSync(cfgFile, orig);
+		}
 	});
 });
 

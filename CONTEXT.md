@@ -34,7 +34,7 @@ Auto Mode 门禁的启用状态:会话内存态,默认开启。有三个操作�
 
 ### 规则层 (rule layer)
 
-判定管线的第一段:确定性规则给出硬性 allow 或 deny。由两部分组成:**内置 deny floor**(bash 危险正则 + 文件路径敏感度分级,只做 deny 声明——误报方向安全;macOS 的 per-user 临时目录经运行时解析的 confstr 族豁免于系统目录分级,交集形态,`authorized_keys` 等文件名族不受豁免)与**用户规则**(allow/deny 正则,由用户配置并背书)。内置层不提供白名单(0.2.0 起,安全审计结论:白名单健全性需要 shell AST 分析)。嵌套调用策略(`codemodeNestedCalls`,ADR-0006):默认与直发同管线;rules-only 时嵌套调用仅走确定性层、灰区直接放行——分层豁免,非跳过。
+判定管线的第一段:确定性规则给出硬性 allow 或 deny。由两部分组成:**内置 deny floor**(bash 危险正则 + 文件路径敏感度分级,只做 deny 声明——误报方向安全;macOS 的 per-user 临时目录经运行时解析的 confstr 族豁免于系统目录分级,交集形态,`authorized_keys` 等文件名族不受豁免)与**用户规则**(allow/deny 正则,由用户配置并背书;文件类 `allow` 对 `readCandidates` 全候选形取交集)。内置层不提供白名单(0.2.0 起,安全审计结论:白名单健全性需要 shell AST 分析)。嵌套调用(含 `codemode` 及其它 `parentToolCallId` 调用)自 0.18.0 起与直发调用完全同管线(ADR-0006 修订;`codemodeNestedCalls: "rules-only"` 已移除)。
 
 ### 双形匹配
 
@@ -66,7 +66,7 @@ ADR-0009。注入 **LLM(chat 路径)**分类器 prompt 的两类附加背景,均
 
 ### 运行时数据豁免
 
-无 UI 会话(`hasUI=false`,subagent 会话即此类)对 `<agentDir>/sessions/**/subagent-artifacts/` 子树的 write/edit 确定性放行(ADR-0008)。仅限 headless:交互会话保有 ask 能力,门禁不静默放弃人可执行的裁决;`hasUI` 是代理信号——pi 的 ExtensionAPI 无 subagent 身份标记(`parentToolCallId` 只标记 codemode 嵌套)。置于用户 deny 与 denyPaths 之后、gray 落分类器之前——用户声明压过内置豁免,且只抬 gray 档。双形从严(every 交集,前缀用祖先重建档);read 与 bash 不豁免。无配置键:与 #54 verdicts 读拒绝同类的"门禁对 pi 自身面的关系陈述",非用户策略。
+无 UI 会话(`hasUI=false`,subagent 会话即此类)对 `<agentDir>/sessions/**/subagent-artifacts/` 子树的 write/edit 确定性放行(ADR-0008)。仅限 headless:交互会话保有 ask 能力,门禁不静默放弃人可执行的裁决;`hasUI` 是代理信号——pi 的 ExtensionAPI 无 subagent 身份标记(`parentToolCallId` 标记来自其它工具发起的嵌套调用,如 `codemode` 或自定义转发工具)。置于用户 deny 与 denyPaths 之后、gray 落分类器之前——用户声明压过内置豁免,且只抬 gray 档。双形从严(every 交集,前缀用祖先重建档);`write` 按字面路径、`edit` 按 `readCandidates` 候选集判定;read 与 bash 不豁免。无配置键:与 #54 verdicts 读拒绝同类的"门禁对 pi 自身面的关系陈述",非用户策略。
 
 ### 自保护层 (self-protection layer)
 
@@ -98,7 +98,7 @@ ADR-0009。注入 **LLM(chat 路径)**分类器 prompt 的两类附加背景,均
 
 ### 原生分类器 (native classifier / classifier model)
 
-经 pi ≥ 0.99 的 `classify()` 协议通道接入分类器层的模型,由宿主模型注册表的 `findOfType("classifier", …)` 解析、以 `model.type === "classifier"` 为类型身份(System One(jev 全 transport)/ llama.cpp 标签概率分类器)。是一切能力判定的锚点:数值置信度、思考级别不适用性等能力命题以**类型身份**为准——LLM 的自由文本恰好模仿 jev reason 格式不改变其身份(其裁决不携带置信度,floor 按构造不触发)。_Avoid_: decisions 模型(0.12 术语,已退役——见下)。
+经 pi ≥ 1.11 的 `classify()` 协议通道接入分类器层的模型,由宿主模型注册表的 `findOfType("classifier", …)` 解析、以 `model.type === "classifier"` 为类型身份(System One(jev 全 transport)/ llama.cpp 标签概率分类器 / `models.json` 中自定义的 `type: "classifier"` 条目,如本地 `pi-decision`)。支持含 `/` 的 provider id(按已注册 provider 最长前缀匹配)与含 `:` 的模型 id(先精确查找再拆分思考后缀)。是一切能力判定的锚点:数值置信度、思考级别不适用性等能力命题以**类型身份**为准——LLM 的自由文本恰好模仿 jev reason 格式不改变其身份(其裁决不携带置信度,floor 按构造不触发)。_Avoid_: decisions 模型(0.12 术语,已退役——见下)。
 
 ### decisions 模型 (decisions model) — 已退役术语
 
@@ -114,7 +114,7 @@ ADR-0009。注入 **LLM(chat 路径)**分类器 prompt 的两类附加背景,均
 
 ### ask 降级
 
-无 UI 可用时(非交互模式:`pi -p` / json / rpc)ask 的处置:一律按 deny 处理。是 fail-closed 在无人值守场景的推论。
+无 UI 可用时(非交互模式:`pi -p` / json,以及未响应 UI 请求的 headless 客户端)ask 的处置:一律按 deny 处理。是 fail-closed 在无人值守场景的推论。注:`pi --mode rpc` 在宿主侧暴露 `hasUI=true`,确认与选择对话框通过 `extension_ui_request` 协议帧发往客户端(带 `blockedKind: "permission"` 元数据)。
 
 ### fail-closed
 

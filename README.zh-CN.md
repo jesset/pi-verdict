@@ -58,11 +58,11 @@ pi --extension ./extensions/pi-verdict.ts
 
 ```
 
-需要 pi ≥ 0.99。交互与非交互(`-p`/json/rpc)会话均支持；非交互模式下 `ask` 降级为 `deny`。
+需要 pi ≥ 1.11。支持交互、RPC(`hasUI=true`，确认与配置篡改对话框透传 `blockedKind: "permission"`)与无 UI(`-p`/`json`，`ask` 降级为 `deny`)会话。
 
 ### 宿主
 
-pi-verdict 0.13+ 需 **pi ≥ 0.99**,仅支持 pi(原生分类器接入,[ADR-0005](docs/adr/0005-native-classifier-migration.md))。老宿主——pi < 0.99 与 [oh-my-pi](https://github.com/can1357/oh-my-pi)(omp)——继续使用 npm 上的 **0.12.x** 线(老宿主配老版本扩展)。0.12 线仍按自身安装位置自锚定到所在宿主的目录树,双宿主并存的机器上跟随扩展副本自身的位置;其在 omp 18 下的分类器模型调用回退 pi-ai compat API(仍然 fail-closed)。细节见 [docs/configuration.md](docs/configuration.md#host-notes-pi-and-oh-my-pi)。
+pi-verdict 0.18+ 需 **pi ≥ 1.11.0**,仅支持 pi(对齐 `pi 1.11` 的字面 `write` / `readCandidates` 路径契约与原生分类器接入,[ADR-0005](docs/adr/0005-native-classifier-migration.md))。老宿主按版本对应:**pi 0.99–1.10** 保留 **0.17.1**;**pi < 0.99** 与 [oh-my-pi](https://github.com/can1357/oh-my-pi)(omp)继续使用 npm 上的 **0.12.x** 线。0.12 线仍按自身安装位置自锚定到所在宿主的目录树,双宿主并存的机器上跟随扩展副本自身的位置;其在 omp 18 下的分类器模型调用回退 pi-ai compat API(仍然 fail-closed)。细节见 [docs/configuration.md](docs/configuration.md#host-notes-pi-and-oh-my-pi)。
 
 | | pi | omp(0.12.x 线) |
 |---|---|---|
@@ -124,7 +124,7 @@ pi-verdict 0.13+ 需 **pi ≥ 0.99**,仅支持 pi(原生分类器接入,[ADR-000
 
 - `allow`/`deny` 为 JS 正则数组；**`deny` 优先于 `allow`**，两者都优先于分类器
 - `denyPaths` 是你声明**受保护**的普通路径列表：触碰触发**终局 ask** 由你裁决(非交互降级 deny)；分类器只被告知路径**存在**，路径明文永不出本机。`grep`/`find`/`ls` 按**整个搜索范围**比较：省略 `path`(pi 默认：当前目录)或传入位于声明路径之上的父目录，同样触发 ask。全新安装会预填一份**入门列表**(`~/.ssh/`、`~/.gnupg`、`~/.mc`、shell rc/profile 文件)
-- `ignoreTools` 列出规则未覆盖的工具(`todo`、`web_search`、MCP/自定义工具)：**直接放行、零模型调用**；列出已覆盖工具(`bash`/`read`/`write`/`edit`/`grep`/`find`/`ls`/`powershell`)的条目无效：它们仍受 deny floor 与你的 allow/deny 规则约束，自保护层也永远先行。全新安装会预填一份**入门列表**(`todo`、`ask_user_question`、`memory_write`、`memory_search`——来自项目 1265 条生产审计的观察)。注意：被豁免的工具失去分类器对 `denyPaths` 的存在性话术警戒(未覆盖工具本就不进路径提取器);MCP 工具名匹配前会归一化——见 [codemode 与 MCP](#pi-099-codemode-与-mcp间接调用同样受门禁)
+- `ignoreTools` 列出规则未覆盖的工具(`todo`、`web_search`、MCP/自定义工具)：**直接放行、零模型调用**；列出已覆盖工具(`bash`/`read`/`write`/`edit`/`grep`/`find`/`ls`/`powershell`)的条目无效：它们仍受 deny floor 与你的 allow/deny 规则约束，自保护层也永远先行。全新安装会预填一份**入门列表**(`todo`、`ask_user_question`、`memory_write`、`memory_search`——来自项目 1265 条生产审计的观察)。注意：被豁免的工具失去分类器对 `denyPaths` 的存在性话术警戒(未覆盖工具本就不进路径提取器);MCP 工具名匹配前会归一化——见 [codemode 与 MCP](#pi-111-codemode-与-mcp间接调用同样受门禁)
 - `builtinDenyFloor: false` 整体关闭内置危险/路径拦截(风险自担；下方自保护层永远开启)
 - `classifierModel` 指定分类器模型，如 `"zai/glm-5.3-flash:low"`(支持思考后缀；缺省 = 会话模型且显式关思考)
 - `classifierModel: "typesafe/jev-latest"` 启用**原生 jev 分类器**——每次灰区裁决经 pi 内置分类器目录发一次结构化 `classify()` 调用(TypeSafe 直连,或 OpenRouter/OpenCode/Cloudflare/Vercel 上的 Jev);详见 [ADR-0005](docs/adr/0005-native-classifier-migration.md)
@@ -152,33 +152,34 @@ pi-verdict 0.13+ 需 **pi ≥ 0.99**,仅支持 pi(原生分类器接入,[ADR-000
 
 ### 原生 jev 分类器([ADR-0005](docs/adr/0005-native-classifier-migration.md))
 
-1. 安装:`pi install npm:pi-verdict`(v0.13+;需 pi ≥ 0.99——老宿主继续用 0.12.x)
-2. 为任一内置 Jev transport 准备好凭证:
+1. 安装:`pi install npm:pi-verdict`(v0.18+;需 pi ≥ 1.11.0——pi 0.99–1.10 保留 0.17.1,更老宿主保留 0.12.x)
+2. 为任一内置 Jev transport 准备好凭证(或在 `models.json` 配置自定义 `type: "classifier"` 条目,如本地 `pi-decision`):
   - **TypeSafe 直连**(`typesafe/jev-latest`):`export TYPESAFE_API_KEY=apikey_...`(console.typesafe.ai 自助发 key)
   - **OpenRouter**(`openrouter/~typesafe/jev-latest`、`openrouter/typesafe/jev-1.13`):pi 内 `/login openrouter`,或 `export OPENROUTER_API_KEY=sk-or-v1...`
-  - 亦经 OpenCode Zen、Cloudflare Workers AI、Vercel AI Gateway 提供(各自登录);llama.cpp chat 模型自带免费本地分类器形态(同 id 的 `model.type: "classifier"` 孪生条目)
+  - 亦经 OpenCode Zen、Cloudflare Workers AI、Vercel AI Gateway 提供(各自登录);llama.cpp chat 模型与 `models.json` 中的 `type: "classifier"` 条目可作为本地原生分类器
 3. 将分类器指向 jev(新会话生效)
   - 持久：在 pi 之外编辑 `~/.pi/agent/config/pi-verdict.json` 并设置 `{ "classifierModel": "typesafe/jev-latest" }`
   - 或者临时试用一次:`PI_AUTO_MODE_MODEL=typesafe/jev-latest pi`
 
 **说明**:
 - 裁决为结构化 `classify()` 应答(choice + probabilities + confidence);reason 行保留历史 `jev:` 概率分解(无标签——`<verdict>` 前缀只存活于审计记录的 rawResponse),其余分类器 API 渲染 `classifier:`
-- 分类器 spec 先经 pi 分类器目录解析(`findOfType`)、chat 注册表兜底;同 id 双型并存(llama.cpp)时原生条目优先;分类器 spec 上的思考后缀警告一次后丢弃(审计 `thinking` 记为 `null`)
-- 自定义端点:在 models.json 覆盖 provider 的 `baseUrl`(0.12 的 `PI_VERDICT_JEV_URL` 逃生口与 `PI_VERDICT_JEV_TRANSPORT` 均已移除——transport 选择即 spec 本身)
+- 分类器 spec 先经 pi 分类器目录解析(`findOfType`)、chat 注册表兜底,按已注册 provider 最长前缀匹配(支持含 `/` 的本地 provider id),并先做精确查找再拆分 `:thinking`(支持 `:BF16`、字面 `:low` 等含冒号模型 id);同 id 双型并存(llama.cpp)时原生条目优先;分类器 spec 上的思考后缀警告一次后丢弃(审计 `thinking` 记为 `null`)
+- 显式 `classifierModel` 解析失败时,门禁警告一次并回退到会话 chat 模型(此时置信地板随之失效,直至原生分类器解析成功)
+- 自定义端点:在 `models.json` 覆盖 provider 的 `baseUrl` 或新增 `type: "classifier"` 模型(0.12 的 `PI_VERDICT_JEV_URL` 逃生口与 `PI_VERDICT_JEV_TRANSPORT` 均已移除——transport 选择即 spec 本身)
 - 沿袭限制:denyPaths 存在性话术仍不达分类器形态模型([ADR-0005](docs/adr/0005-native-classifier-migration.md));TypeSafe 直连的单次成本显示 $0(其 API 不返回 cost)
 
 jev 的校准 confidence 正是置信地板的判定依据——搭配第二层使用(`"classifierMinConfidence", "classifierFallbackModel"`)，让低置信调用交由更深的模型复裁，而非就地生效([ADR-0004](docs/adr/0004-classifier-fallback-cascade.md))。
 
-### pi 0.99 codemode 与 MCP:间接调用同样受门禁
+### pi 1.11 codemode 与 MCP:间接调用同样受门禁
 
-pi 0.99 可以在 QuickJS 沙箱(`codemode`)里运行模型写的 JavaScript 去调用 pi 的工具,MCP 服务器则以 `mcp__<server>__<tool>` 注册工具。这两个新增面都不会绕过本门禁:
+pi 可以在 QuickJS 沙箱(`codemode`)里运行模型写的 JavaScript 去调用 pi 的工具,MCP 服务器则以 `mcp__<server>__<tool>` 注册工具。这两个面都不会绕过本门禁:
 
 - **嵌套调用与直接调用同样过门**——pi 把 codemode 脚本发起的每一次工具调用都路由到同一条 `tool_call` 管线(带 `parentToolCallId`,id 形如 `<父id>/<n>`);被拦截的调用以错误形式回传脚本,模型可见
 - **MCP 工具落入灰区**——规则层只覆盖内置命令/文件工具;每次 `mcp__*` 调用都走分类器,含 fail-closed
 - **`ignoreTools` 与 MCP 工具名**:工具名会归一化——`[A-Za-z0-9_]` 之外的字符统一变 `_`(`mcp__dev-radius__x` → `mcp__dev_radius__x`);豁免条目必须写归一化后的形态
 - **成本放大**:单个脚本最多可发 256 次嵌套调用,灰区调用逐个分类,慢的 LLM 分类器会把单次延迟成倍放大
 - **暴露边界**:添加 MCP 服务器会自动开启 codemode,而 `pi --no-extensions -e builtin:mcp` 可在不加载任何扩展(即无本门禁)的情况下启用 MCP 工具。门禁自身即扩展,在完全不加载扩展的会话中无法生效;此边界为 pi 扩展模型的固有属性,此处显式陈述而非掩饰
-- **批量延迟可配置**([ADR-0006](docs/adr/0006-codemode-nested-calls-policy.md)):每个嵌套调用独立裁决且灰区裁决为串行(实测 ~350ms/次),大脚本批次的判定开销可观。`"codemodeNestedCalls": "rules-only"` 让嵌套调用只走确定性层(规则、floor、自保护、denyPaths + ask)——灰区直接放行;代价是规则层放行、但分类器会拦的动作(如未声明 denyPaths 时的嵌套 `bash head ~/.ssh/config`)同样放行。两种模式下审计记录均携带 `toolCallId`/`parentToolCallId` 归因
+- **`codemodeNestedCalls: "rules-only"` 已在 0.18.0 移除**([ADR-0006](docs/adr/0006-codemode-nested-calls-policy.md) 修订):所有嵌套调用均走完整判定管线。配置中若仍保留 `codemodeNestedCalls`,会被忽略并在会话启动时警告一次;请改用 `ignoreTools` 与 `allow` 规则显式声明豁免。审计记录仍保留 `toolCallId`/`parentToolCallId` 归因
 
 ### 自保护(门禁守护自身——[ADR-0001](docs/adr/0001-self-protection-layer.md))
 
@@ -230,18 +231,17 @@ tool_call
   │       (唯一的内置放行是 pi 自身的 subagent-artifacts 子树,仅限
   │       headless,ADR-0008)
   │
-  ├─ 2. 灰区 → 嵌套策略,再进模型分类器
-  │     ├─ 嵌套调用(codemode)+ codemodeNestedCalls=rules-only → 放行;
-  │     │   上方确定性层已全部跑完(ADR-0006)
-  │     ├─ gate(默认,或直发调用)→ 分类器:原生 classify()
-  │     │   (choice + probabilities + confidence;reason 无标签,完整契约行
-  │     │   存审计 rawResponse)或 chat 路径(会话模型自省)的
-  │     │   <verdict>…</verdict> 前缀锚定自由文本
+  ├─ 2. 灰区 → 模型分类器
+  │     └─ 全部调用(直发与嵌套;codemodeNestedCalls=rules-only 已于
+  │         0.18.0 移除,ADR-0006 修订)→ 分类器:原生 classify()
+  │         (choice + probabilities + confidence;reason 无标签,完整契约行
+  │         存审计 rawResponse)或 chat 路径(会话模型自省)的
+  │         <verdict>…</verdict> 前缀锚定自由文本
   │
   └─ 3. 三态裁决
         ├─ allow → 放行
         ├─ deny  → 拦截,理由回传 agent
-        └─ ask   → 人工确认;非交互模式降级为 deny
+        └─ ask   → 人工确认(blockedKind: "permission");无 UI 模式降级为 deny
 
 ```
 
@@ -262,7 +262,7 @@ tool_call
 ## 状态与限制
 
 - 设计上在你的操作面无内置白名单(见[绕过测试](research/rule-layer-security-audit.md)与[用户自定义规则](#用户自定义规则pi-verdictjson)；唯一内置放行是 pi 自身的 subagent-artifacts 子树、仅限 headless,[ADR-0008](docs/adr/0008-agentdir-sessions-write-exemption.md))；allow 配置为空时大多数命令进分类器 —— 延迟敏感可 `--auto-mode-model` 指向轻量模型
-- 路径敏感度 floor(S0–S5)作用于文件类工具(与宿主对齐 `@` 前缀、`file://` URL 和 Unicode 空格归一化)与 bash 文件操作数：`cat ~/.ssh/id_rsa` 与 `read ~/.ssh/id_rsa` 同在 S0 拦截；项目内可执行入口(`.git/hooks|config|modules`、`.gitmodules`、`.pi/extensions`、`.pi/npm`、`.pi/settings.json`)写入命中 S3 拦截。bash 操作数提取按未加引号的 `|`/`&`/`;`/换行切分、剥离引号、展开常见前缀(`env`/`command`/`nice`/`nohup`/`time`/`exec`/`timeout`)、检查 `<` 输入重定向与 `-f`/`--file` 参数并跳过带值选项(`rg -g "*.ts" credentials src/` 不会误拦)。残余缺口：heredoc 正文(`bash <<EOF`)、`xargs` 之后或动态拼接的读取命令仍回落分类器
+- 路径敏感度 floor(S0–S5)作用于文件类工具(对齐 `pi ≥ 1.11.0`:`write` 保持字面路径、不剥离前导 `@` 且不折叠 Unicode 空格;`read`/`edit`/`grep`/`find`/`ls` 展开 `readCandidates` 变体及分段 `file://` URL 形式)与 bash 文件操作数：`cat ~/.ssh/id_rsa` 与 `read ~/.ssh/id_rsa` 同在 S0 拦截；项目内可执行入口(`.git/hooks|config|modules`、`.gitmodules`、`.pi/extensions`、`.pi/npm`、`.pi/settings.json`)写入命中 S3 拦截。bash 操作数提取按未加引号的 `|`/`&`/`;`/换行切分、剥离引号、展开常见前缀(`env`/`command`/`nice`/`nohup`/`time`/`exec`/`timeout`)、检查 `<` 输入重定向与 `-f`/`--file` 参数并跳过带值选项(`rg -g "*.ts" credentials src/` 不会误拦)。残余缺口：heredoc 正文(`bash <<EOF`)、`xargs` 之后或动态拼接的读取命令仍回落分类器
 - 对 scope 工具(`grep`/`find`/`ls`)，S0 floor 约束的是**整个搜索子树**而非仅命名根：搜索范围覆盖 S0 材料(如省略 path 的 grep 其 cwd 含 `.env`)即被 floor 拦截。子树扫描有界(BFS、深度 ≤ 8、≤ 500 个条目、跳过 `node_modules`/`.git`、不跟随符号链接)，触达深度或条目上限时按 fail-closed 降级为 `gray` 交分类器裁决，不再静默规则放行
 - MCP 与自定义工具：自保护层迭代扫描嵌套对象与数组中的所有字符串值(含 verdicts 祖先子树检查、门禁自身文件与内嵌路径/URI 提取)，命中即 deny；`ignoreTools` 无法削弱(layer 0 先于一切豁免)
 - Windows 下内置 floor 仅覆盖 bash 形态模式——PowerShell 原生危险命令(`Remove-Item -Recurse -Force`、`Invoke-Expression`、`Set-ExecutionPolicy` 等)依赖分类器兜底(fail-closed)
@@ -274,6 +274,8 @@ tool_call
 - `denyPaths` 的 bash token 不含空格：**声明路径本身含空格时**，bash 拼写无法被提取器识别——`cat "/path with space/x"` 被拆成两个 token 永不命中(文件类工具仍命中，其路径不经 token 化)。glob 覆盖基名末段(`denyPaths: ["/proj/personal"]` 时 `cat /proj/pers*`)同样漏过——基名自身从未字面出现。经 shell 发起的递归搜索在两种拼写下都漏过——不带路径参数(默认搜 cwd，如裸 `rg foo`)或带父目录参数(`rg foo <声明路径的父目录>`)：无参命令根本不产生 token，带参时 bash token 只做单向比较；同一形状经 `grep`/`find`/`ls` 工具发起则由双向子树比较覆盖。三个洞与上述替换/base64 一样回落到分类器的存在性话术
 - 自保护 bash 匹配是子串正则——可被混淆绕过；变更检测兜底覆盖会话内绕过，跨会话基线(启动时哈希比对与变更确认，含升级 UX)按 ADR-0001 为二期
 - dev checkout(从仓库而非 `<agentDir>/extensions/` 运行扩展)不受自保护——下一个正常会话加载的安装副本只在其自身会话的门禁内受保护
+- `pi ≥ 1.5.0` 上 `npm:` 门禁包安装失败时仅打印启动告警并继续无门禁运行——若需安装失败即终止，应由外部启动器强制校验
+- 同进程多扩展信任边界：扩展共享进程特权并按加载顺序执行，前置扩展篡改 `event.input` 或后置扩展覆盖返回值的行为超出本扩展的威胁模型
 
 **verdict 不是沙箱。** 它在 pi 进程内裁决工具调用；不能遏制恶意代码、不能防护被攻陷的进程、不守护手工 `!` shell 逃逸。需要隔离请用操作系统级沙箱。
 
@@ -285,6 +287,7 @@ tool_call
 bun install
 bun run typecheck
 bun test          # 离线桩测试:自保护 / 变更检测 / deny floor / 用户规则 / denyPaths / 绕过回归 / 分类器重试 / 命令 / toggle 快捷键
+bun run test:compat # PR 级真实宿主兼容烟测(基于已安装的 pi ≥ 1.11.0)
 ```
 
 Issue tracker 与决策记录在 GitHub issues(「地图」issue #1 为索引)。
