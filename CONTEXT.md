@@ -118,7 +118,7 @@ ADR-0009。注入 **LLM(chat 路径)**分类器 prompt 的两类附加背景,均
 
 ### ask 超时策略 (ask timeout policy)
 
-针对有 UI 会话(`hasUI=true`,含无人值守 TUI 与未实现 UI 应答的 RPC 客户端)的 fail-closed 防阻塞机制(ADR-0010)。采用正交双键配置:`askTimeoutSeconds`(默认 `null` = 无限等待,`0` = 跳过对话框立即拦截,`0 < N ≤ 86400` = 等待 N 秒超时后拦截)与 `askTimeoutAction`(当前仅支持 `"deny"`,默认 `"deny"`,非法值告警并收敛回 `"deny"`)。支持单次自动化入口 `--auto-mode-ask-timeout` / `PI_AUTO_MODE_ASK_TIMEOUT` 覆盖(优先级:flag > env > config > `null`,`off`/`null`/`none` 可显式重置为无限等待)。作用于分类器 ask、受保护路径 ask(恪守 ADR-0002 零路径明文泄漏)与 ADR-0001 配置变更检测弹窗(超时自动回滚 + 本会话 fail-closed);审计中独立记为 `userAnswer: "timed-out"` + `timeoutAction: "deny"`,避免污染人工应答 ground truth。
+针对有 UI 会话(`hasUI=true`,含无人值守 TUI 与未实现 UI 应答的 RPC 客户端)的 fail-closed 防阻塞机制(ADR-0010)。采用正交双键配置:`askTimeoutSeconds`(默认 `120` = 等待 120 秒超时后拦截,`null` = 无限等待,`0` = 跳过对话框立即拦截,`0 < N ≤ 86400` = 等待 N 秒超时后拦截;非法值告警并回退 `120`)与 `askTimeoutAction`(当前仅支持 `"deny"`,默认 `"deny"`,非法值告警并收敛回 `"deny"`)。支持单次自动化入口 `--auto-mode-ask-timeout` / `PI_AUTO_MODE_ASK_TIMEOUT` 覆盖(优先级:flag > env > config > `120`,`off`/`null`/`none` 可显式关闭超时恢复无限等待)。作用于分类器 ask、受保护路径 ask(恪守 ADR-0002 零路径明文泄漏)与 ADR-0001 配置变更检测弹窗(超时自动回滚 + 本会话 fail-closed);审计中独立记为 `userAnswer: "timed-out"` + `timeoutAction: "deny"`,避免污染人工应答 ground truth。
 
 ### fail-closed
 

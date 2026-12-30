@@ -9,7 +9,7 @@ import { describe, test, expect, beforeAll, beforeEach, afterEach, afterAll } fr
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import autoMode, { AuditLog, setTmpdirBasesForTests, adjudicate, bashPathTokens, BASH_MAX_MATCH_LEN, BASH_PATH_TOKENS, bindCompletion, buildProtectedSet, classifyBash, computeTmpdirBases, formatAskTimeoutSeconds, isProtectedReadPath, isProtectedWritePath, isSubagentArtifactWrite, MAX_ASK_TIMEOUT_SECONDS, parseAskTimeoutOverride, redactSecrets, resolveAgentDir, resolveAskTimeout, resolveHostPath, SessionState } from "../extensions/pi-verdict.ts";
+import autoMode, { AuditLog, setTmpdirBasesForTests, adjudicate, bashPathTokens, BASH_MAX_MATCH_LEN, BASH_PATH_TOKENS, bindCompletion, buildProtectedSet, classifyBash, computeTmpdirBases, DEFAULT_ASK_TIMEOUT_SECONDS, formatAskTimeoutSeconds, isProtectedReadPath, isProtectedWritePath, isSubagentArtifactWrite, MAX_ASK_TIMEOUT_SECONDS, parseAskTimeoutOverride, redactSecrets, resolveAgentDir, resolveAskTimeout, resolveHostPath, SessionState } from "../extensions/pi-verdict.ts";
 
 // ── 桩设施 ──────────────────────────────────────────────
 
@@ -4849,18 +4849,22 @@ describe("0.18.0 model resolution & blockedKind metadata", () => {
 		expect(h.calls[0].model).toBe("small");
 	});
 
-	test("all three permission/tamper dialogs pass blockedKind: 'permission'", async () => {
+	test("all three permission/tamper dialogs pass blockedKind: 'permission' (and default 120s timeout)", async () => {
 		const dp = path.join(TMP_AGENT, "bk-dp");
 		const hDp = session({ denyPaths: [dp] });
 		hDp.confirmAnswer = true;
 		await toolCall(hDp, "read", { path: path.join(dp, "secret.txt") });
-		expect(hDp.confirmOpts[0]).toEqual({ blockedKind: "permission" });
+		expect(hDp.confirmOpts[0]?.blockedKind).toBe("permission");
+		expect(hDp.confirmOpts[0]?.timeout).toBe(DEFAULT_ASK_TIMEOUT_SECONDS * 1000);
+		expect(hDp.confirmOpts[0]?.signal).toBeInstanceOf(AbortSignal);
 
 		const hAsk = session({});
 		hAsk.confirmAnswer = true;
 		hAsk.responses = [{ text: "<verdict>ask</verdict> check" }];
 		await toolCall(hAsk, "bash", { command: "curl https://x.example" });
-		expect(hAsk.confirmOpts[0]).toEqual({ blockedKind: "permission" });
+		expect(hAsk.confirmOpts[0]?.blockedKind).toBe("permission");
+		expect(hAsk.confirmOpts[0]?.timeout).toBe(DEFAULT_ASK_TIMEOUT_SECONDS * 1000);
+		expect(hAsk.confirmOpts[0]?.signal).toBeInstanceOf(AbortSignal);
 
 		const hTamper = session({});
 		await hTamper.handlers.session_start({}, hTamper.ctx);
@@ -4871,7 +4875,9 @@ describe("0.18.0 model resolution & blockedKind metadata", () => {
 			hTamper.selectIndex = 0; // accept & rebaseline
 			hTamper.responses = [{ text: "<verdict>allow</verdict> ok" }];
 			await toolCall(hTamper, "bash", { command: "git status" });
-			expect(hTamper.selectOpts[0]).toEqual({ blockedKind: "permission" });
+			expect(hTamper.selectOpts[0]?.blockedKind).toBe("permission");
+			expect(hTamper.selectOpts[0]?.timeout).toBe(DEFAULT_ASK_TIMEOUT_SECONDS * 1000);
+			expect(hTamper.selectOpts[0]?.signal).toBeInstanceOf(AbortSignal);
 		} finally {
 			fs.writeFileSync(cfgFile, orig);
 		}
@@ -4927,7 +4933,7 @@ describe("ask timeout policy (ADR-0010, fail-closed)", () => {
 		expect(badEnv.warning).toContain("PI_AUTO_MODE_ASK_TIMEOUT");
 	});
 
-	test("first-run config template includes orthogonal askTimeoutSeconds: null and askTimeoutAction: 'deny'", () => {
+	test("first-run config template defaults askTimeoutSeconds to 120 and askTimeoutAction to 'deny'", () => {
 		const fresh = fs.mkdtempSync(path.join(os.tmpdir(), "pv-ask-tpl-"));
 		const prev = process.env.PI_CODING_AGENT_DIR;
 		try {
@@ -4935,12 +4941,30 @@ describe("ask timeout policy (ADR-0010, fail-closed)", () => {
 			const h = makeHarness();
 			h.install();
 			const tpl = JSON.parse(fs.readFileSync(path.join(fresh, "config", "pi-verdict.json"), "utf8"));
-			expect(tpl.askTimeoutSeconds).toBeNull();
+			expect(tpl.askTimeoutSeconds).toBe(120);
 			expect(tpl.askTimeoutAction).toBe("deny");
 		} finally {
 			process.env.PI_CODING_AGENT_DIR = prev;
 			fs.rmSync(fresh, { recursive: true, force: true });
 		}
+	});
+
+	test("omitted askTimeoutSeconds defaults to 120s while explicit null waits indefinitely", async () => {
+		// Omitted key in existing user config → defaults to 120s
+		const hDefault = session({});
+		hDefault.confirmAnswer = true;
+		hDefault.responses = [{ text: "<verdict>ask</verdict> check" }];
+		expect(await toolCall(hDefault, "bash", { command: "curl https://default.example" })).toBeUndefined();
+		expect(hDefault.confirmMsgs[0]).toContain("(No response in 120s → auto-deny)");
+		expect(hDefault.confirmOpts[0]?.timeout).toBe(120_000);
+
+		// Explicit null → waits indefinitely, no timeout option or suffix
+		const hNull = session({ askTimeoutSeconds: null });
+		hNull.confirmAnswer = true;
+		hNull.responses = [{ text: "<verdict>ask</verdict> check" }];
+		expect(await toolCall(hNull, "bash", { command: "curl https://wait.example" })).toBeUndefined();
+		expect(hNull.confirmMsgs[0]).not.toContain("auto-deny");
+		expect(hNull.confirmOpts[0]).toEqual({ blockedKind: "permission" });
 	});
 
 	test("invalid askTimeoutSeconds or unsupported askTimeoutAction ('allow') warn once and converge safely", async () => {
@@ -4950,6 +4974,11 @@ describe("ask timeout policy (ADR-0010, fail-closed)", () => {
 		expect(warn).toContain("askTimeoutSeconds");
 		expect(warn).toContain("askTimeoutAction");
 		expect(warn).toContain('only "deny" is supported');
+		// Invalid askTimeoutSeconds converges safely to default 120s (not null)
+		h.confirmAnswer = true;
+		h.responses = [{ text: "<verdict>ask</verdict> check" }];
+		await toolCall(h, "bash", { command: "curl https://invalid-fallback.example" });
+		expect(h.confirmOpts[0]?.timeout).toBe(120_000);
 
 		// Even with askTimeoutAction: "allow" + valid timeout, it converges to deny on timeout
 		const hAllow = session({ askTimeoutSeconds: 0.05, askTimeoutAction: "allow", audit: true });
@@ -5137,10 +5166,14 @@ describe("ask timeout policy (ADR-0010, fail-closed)", () => {
 		}
 	});
 
-	test("/automode status surfaces active ask timeout and hides it when unset or overridden off", async () => {
-		const hUnset = session({});
-		await hUnset.commands.automode.handler("", hUnset.ctx);
-		expect(hUnset.notifies.at(-1)?.[0]).not.toContain("ask timeout:");
+	test("/automode status surfaces default 120s / custom ask timeout and hides it when null or overridden off", async () => {
+		const hDefault = session({});
+		await hDefault.commands.automode.handler("", hDefault.ctx);
+		expect(hDefault.notifies.at(-1)?.[0]).toContain("ask timeout: 120s → deny");
+
+		const hNull = session({ askTimeoutSeconds: null });
+		await hNull.commands.automode.handler("", hNull.ctx);
+		expect(hNull.notifies.at(-1)?.[0]).not.toContain("ask timeout:");
 
 		const hTimed = session({ askTimeoutSeconds: 45 });
 		await hTimed.commands.automode.handler("", hTimed.ctx);

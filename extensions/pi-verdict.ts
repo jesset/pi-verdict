@@ -57,8 +57,8 @@
  *                                   = thinking explicitly disabled)
  *   PI_AUTO_MODE_MODEL             env-var form of the above
  *   --auto-mode-ask-timeout <s|off> seconds to wait on interactive ask before
- *                                   auto-denying (0 = immediate deny; off/null =
- *                                   wait indefinitely; overrides config)
+ *                                   auto-denying (default: 120; 0 = immediate deny;
+ *                                   off/null = wait indefinitely; overrides config)
  *   PI_AUTO_MODE_ASK_TIMEOUT       env-var form of the above (flag wins)
  *   --auto-mode-debug              notify on every verdict (incl. allows)
  *   PI_AUTO_MODE_DEBUG=1           env-var form of the above (kept for compat)
@@ -565,8 +565,11 @@ function resolveToggleShortcut(raw: unknown): { key: string | null; warning: str
 
 /** ADR-0010: fail-closed timeout policy for interactive ask prompts. Currently
  *  only "deny" is supported; kept orthogonal to askTimeoutSeconds so timeout
- *  enablement (null vs seconds) stays separate from the timeout action. */
+ *  enablement (seconds vs null) stays separate from the timeout action. */
 export type AskTimeoutAction = "deny";
+/** Default interactive ask timeout in seconds (ADR-0010). Explicit null / "off"
+ *  disables the timeout and waits indefinitely. */
+export const DEFAULT_ASK_TIMEOUT_SECONDS = 120;
 /** Upper bound for askTimeoutSeconds (24h, well below Node/Bun's 32-bit signed
  *  setTimeout limit of ~24.8 days). */
 export const MAX_ASK_TIMEOUT_SECONDS = 86_400;
@@ -591,7 +594,7 @@ export function parseAskTimeoutOverride(raw: string): { ok: true; seconds: numbe
 	return { ok: true, seconds: n };
 }
 
-/** Resolve effective askTimeoutSeconds with precedence: flag > env > config > null.
+/** Resolve effective askTimeoutSeconds with precedence: flag > env > config (default 120).
  *  Invalid flag/env overrides emit a diagnostic warning and fall through safely. */
 export function resolveAskTimeout(
 	flagRaw: string | undefined,
@@ -659,15 +662,15 @@ interface UserRules {
 	 *  opt-in: the text leaves the machine for the classifier provider. */
 	classifierContextFiles: boolean;
 	/** ADR-0010: seconds to wait on interactive ask prompts before applying
-	 *  askTimeoutAction (0 = immediate deny without showing a dialog; null = wait
-	 *  indefinitely, preserving default interactive behavior). */
+	 *  askTimeoutAction (default 120; 0 = immediate deny without showing a dialog;
+	 *  null = wait indefinitely). */
 	askTimeoutSeconds: number | null;
 	/** ADR-0010: action taken when an interactive ask times out. Fail-closed only:
 	 *  "deny" is the sole supported value; invalid values warn and converge to "deny". */
 	askTimeoutAction: AskTimeoutAction;
 }
 
-const EMPTY_RULES: UserRules = { allow: [], deny: [], denyPaths: [], ignoreTools: [], builtinDenyFloor: true, classifierModel: null, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, audit: false, notifyAllows: false, classifierMinConfidence: null, classifierFallbackModel: null, classifierFallbackMode: "enforce", auditRedactSecrets: true, allowIntents: [], denyIntents: [], classifierContextFiles: false, askTimeoutSeconds: null, askTimeoutAction: "deny" };
+const EMPTY_RULES: UserRules = { allow: [], deny: [], denyPaths: [], ignoreTools: [], builtinDenyFloor: true, classifierModel: null, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, audit: false, notifyAllows: false, classifierMinConfidence: null, classifierFallbackModel: null, classifierFallbackMode: "enforce", auditRedactSecrets: true, allowIntents: [], denyIntents: [], classifierContextFiles: false, askTimeoutSeconds: DEFAULT_ASK_TIMEOUT_SECONDS, askTimeoutAction: "deny" };
 
 /** This module's own file location (import.meta.url resolved; null = unresolvable). */
 const OWN_FILE_PATH: string | null = (() => {
@@ -744,7 +747,7 @@ const USER_CONFIG_TEMPLATE = `${JSON.stringify({
 	allowIntents: [],
 	denyIntents: [],
 	classifierContextFiles: false,
-	askTimeoutSeconds: null,
+	askTimeoutSeconds: DEFAULT_ASK_TIMEOUT_SECONDS,
 	askTimeoutAction: "deny",
 }, null, 2)}\n`;
 
@@ -847,13 +850,15 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 		const denyIntents = intents("denyIntents", raw.denyIntents);
 		if (raw.classifierContextFiles !== undefined && typeof raw.classifierContextFiles !== "boolean") skipped.push(`classifierContextFiles: ${JSON.stringify(raw.classifierContextFiles)}`);
 		// ADR-0010: orthogonal ask timeout config (duration + fail-closed action).
-		// Invalid values skip into the one-shot warning channel and converge safely
-		// (askTimeoutSeconds → null, askTimeoutAction → "deny").
+		// Missing key defaults to DEFAULT_ASK_TIMEOUT_SECONDS (120); explicit null
+		// waits indefinitely; invalid values skip into the one-shot warning channel
+		// and converge safely (askTimeoutSeconds → 120, askTimeoutAction → "deny").
 		const askTimeoutRaw = raw.askTimeoutSeconds;
 		const askTimeoutOk = typeof askTimeoutRaw === "number" && Number.isFinite(askTimeoutRaw) && askTimeoutRaw >= 0 && askTimeoutRaw <= MAX_ASK_TIMEOUT_SECONDS;
 		if (askTimeoutRaw !== undefined && askTimeoutRaw !== null && !askTimeoutOk) {
 			skipped.push(`askTimeoutSeconds: ${JSON.stringify(askTimeoutRaw)} (expected null or seconds 0..${MAX_ASK_TIMEOUT_SECONDS})`);
 		}
+		const askTimeoutSeconds = askTimeoutRaw === null ? null : askTimeoutOk ? askTimeoutRaw : DEFAULT_ASK_TIMEOUT_SECONDS;
 		const askActionRaw = raw.askTimeoutAction;
 		if (askActionRaw !== undefined && askActionRaw !== "deny") {
 			skipped.push(`askTimeoutAction: ${JSON.stringify(askActionRaw)} (only "deny" is supported)`);
@@ -876,7 +881,7 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 				allowIntents,
 				denyIntents,
 				classifierContextFiles: raw.classifierContextFiles === true,
-				askTimeoutSeconds: askTimeoutOk ? askTimeoutRaw : null,
+				askTimeoutSeconds,
 				askTimeoutAction: "deny",
 			},
 			skipped,
@@ -3170,7 +3175,7 @@ export interface AutoModeDeps {
 export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	pi.registerFlag("auto-mode", { description: "Enable Auto Mode (rules + model classifier gating for tool calls)", type: "boolean", default: true });
 	pi.registerFlag("auto-mode-model", { description: "Classifier model as provider/id[:thinking] (pi --model syntax; default: inherit session model)", type: "string" });
-	pi.registerFlag("auto-mode-ask-timeout", { description: "Seconds to wait on interactive ask before auto-denying (0 = immediate deny; off/null = wait indefinitely)", type: "string" });
+	pi.registerFlag("auto-mode-ask-timeout", { description: `Seconds to wait on interactive ask before auto-denying (default: ${DEFAULT_ASK_TIMEOUT_SECONDS}; 0 = immediate deny; off/null = wait indefinitely)`, type: "string" });
 	pi.registerFlag("auto-mode-debug", { description: "Notify every verdict incl. allows", type: "boolean", default: false });
 
 	let enabled = pi.getFlag("auto-mode") !== false;

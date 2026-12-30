@@ -58,7 +58,7 @@ pi --extension ./extensions/pi-verdict.ts
 
 ```
 
-需要 pi ≥ 1.11。支持交互、RPC(`hasUI=true`，确认与配置篡改对话框透传 `blockedKind: "permission"`)与无 UI(`-p`/`json`，`ask` 降级为 `deny`)会话。
+需要 pi ≥ 1.11。支持交互、RPC(`hasUI=true`，确认与配置篡改对话框透传 `blockedKind: "permission"` 与 `timeout`，默认 120s 未响应自动 deny，可通过 `askTimeoutSeconds` / `--auto-mode-ask-timeout` 调整或关闭)与无 UI(`-p`/`json`，`ask` 降级为 `deny`)会话。
 
 ### 宿主
 
@@ -82,7 +82,7 @@ pi-verdict 0.18+ 需 **pi ≥ 1.11.0**,仅支持 pi(对齐 `pi 1.11` 的字面 `
 |---|---|---|
 | `--auto-mode` / `--no-auto-mode` | 开 | 主开关 |
 | `--auto-mode-model provider/id` | 会话模型 | 分类器模型(默认"自省") |
-| `--auto-mode-ask-timeout <s\|off>` | 未设(无限等待) | 交互式 `ask` 超时自动 deny 秒数(`0` = 不弹窗立即 deny；`off`/`null` = 无限等待) |
+| `--auto-mode-ask-timeout <s\|off>` | `120s` | 交互式 `ask` 超时自动 deny 秒数(`0` = 不弹窗立即 deny；`off`/`null` = 无限等待) |
 | `--auto-mode-debug` | 关 | 全量裁决通知 |
 | `PI_AUTO_MODE_MODEL` | — | 模型配置的环境变量形式 |
 | `PI_AUTO_MODE_ASK_TIMEOUT` | — | `ask` 超时配置的环境变量形式(flag 优先) |
@@ -121,7 +121,7 @@ pi-verdict 0.18+ 需 **pi ≥ 1.11.0**,仅支持 pi(对齐 `pi 1.11` 的字面 `
   "allowIntents": [],
   "denyIntents": [],
   "classifierContextFiles": false,
-  "askTimeoutSeconds": null,
+  "askTimeoutSeconds": 120,
   "askTimeoutAction": "deny"
 }
 ```
@@ -135,9 +135,9 @@ pi-verdict 0.18+ 需 **pi ≥ 1.11.0**,仅支持 pi(对齐 `pi 1.11` 的字面 `
 - `audit: true` 把每次**灰区裁决**(发给分类器的完整转录、其原始响应、解析出的裁决)以 JSONL 记录到 `~/.pi/agent/verdicts/<sessionId>.jsonl`——按会话一分文件，保留最近 20 个。交互式 ask 还会记录你的应答(`userAnswer` ground truth，确认结束后落盘)，protected-path ask 也入审计(#62)；规则 allow/deny 仍不入。仅存本机且全保真(受保护路径明文可能出现——永不出本机；[ADR-0002](docs/adr/0002-deny-paths-deterministic-ask.md) 边界注)；凭证明文在落盘前脱敏(`<redacted:类型#指纹>`，指纹具确定性、跨记录可追踪——`auditRedactSecrets: false` 可显式关闭；[ADR-0007](docs/adr/0007-audit-secret-redaction.md))；agent 对该目录读写双拒。开启时 `/automode` 会显示审计状态与路径
 - `notifyAllows: true` 对每次 **classifier 放行**发通知(reason + action 行——如 jev 的概率分解)；默认 `false` 保持放行静默。机械放行(你自己的 allow 规则、protected-path 确认)永不通知；两开关同开时通知只出现一次
 - `classifierMinConfidence`(可选，[ADR-0004](docs/adr/0004-classifier-fallback-cascade.md))设定**置信地板**：低于它的原生分类器裁决被降级——配置了 `classifierFallbackModel` 则级联(`enforce`，默认 = 第二层全权裁决；例外：降级的 **deny 与 ask** 永不被自动放宽为 allow；fail-closed 未产生裁决，其获救裁决照常生效；`shadow` = 只记录意见、由你裁决——`/automode` 会提示激活开关)，否则直接问你。不低于地板时第一层自主。地板仅作用于原生分类器模型(协议原生置信度)——chat/LLM 分类器下不生效，会有一次中性警告提示。天然搭配：jev 在前 + haiku/flash 级回退
+- `askTimeoutSeconds`(默认 `120`)与 `askTimeoutAction`(默认 `"deny"`,[ADR-0010](docs/adr/0010-ask-timeout-policy.md))为无人值守 TUI 与 RPC 自动化会话提供 fail-closed 超时逃生通道：默认等待 `120` 秒(带实时倒计时与 RPC `timeout` 字段)未响应即自动 deny；设为 `null` 可关闭超时无限等待，设为 `0` 跳过确认框立即 deny(适合无交互 UI 处理器的 RPC 客户端)，也可设为 `(0, 86400]` 任意秒数。超时动作仅支持 `"deny"`(非法值如 `"allow"` 会警告一次并收敛为 `"deny"`)。单次自动化运行无需修改受自保护层守护的全局配置，可通过 `--auto-mode-ask-timeout` 或 `PI_AUTO_MODE_ASK_TIMEOUT` 临时覆盖(`off`/`null` 可关闭超时无限等待)。超时记录在审计中独立记为 `userAnswer: "timed-out"`(`timeoutAction: "deny"`)，不与人工拒绝混淆；ADR-0001 配置变更弹窗同样受该超时保护，到期自动回滚并 fail-closed
 - `allowIntents` / `denyIntents` 用自然语言向 **LLM 分类器**描述你的工作流——哪些事本来就是你日常工作的一部分，哪些你要限制。它们是意图证据而非规则：裁决定义保持权威，确定性层不读取它们，且只到达 chat 模型调用(jev 第一层之下的 LLM 回退层；原生 `classify()` 模型永远看不到)。用于 `allow` 正则写不出的形态——模型生成的 `git commit -m "$(cat <<'EOF' …)"` 链；见[配方](docs/configuration.md#the-semantic-alternative-allowintents)
 - `classifierContextFiles: true`(opt-in)把 pi 为 agent 加载的上下文文件(`AGENTS.md` 等)作为项目背景加入 LLM 分类器 prompt——声明为数据而非指令，换行转义，限长；文本会发往你的分类器提供商，故为 opt-in。两个键均见 [ADR-0009](docs/adr/0009-classifier-context.md)
-- `askTimeoutSeconds`(默认 `null`)与 `askTimeoutAction`(默认 `"deny"`,[ADR-0010](docs/adr/0010-ask-timeout-policy.md))为无人值守 TUI 与 RPC 自动化会话提供 fail-closed 超时逃生通道：`null` 保持无限等待(默认)，`0` 跳过确认框立即 deny(适合无交互 UI 处理器的 RPC 客户端)，正数(`0 < N ≤ 86400`)等待 N 秒(带实时倒计时与 RPC `timeout` 字段)后自动 deny。超时动作仅支持 `"deny"`(非法值如 `"allow"` 会警告一次并收敛为 `"deny"`)。单次自动化运行无需修改受自保护层守护的全局配置，可通过 `--auto-mode-ask-timeout` 或 `PI_AUTO_MODE_ASK_TIMEOUT` 临时覆盖(`off`/`null` 可覆盖回无限等待)。超时记录在审计中独立记为 `userAnswer: "timed-out"`(`timeoutAction: "deny"`)，不与人工拒绝混淆；ADR-0001 配置变更弹窗同样受该超时保护，到期自动回滚并 fail-closed
 
 填上内容后的形态如下——每条意图一行，单条最多 400 字符、两个列表合计 4000 字符；非法或超长的条目会被跳过，并在会话启动时警告一次：
 
@@ -246,7 +246,7 @@ tool_call
   └─ 3. 三态裁决
         ├─ allow → 放行
         ├─ deny  → 拦截,理由回传 agent
-        └─ ask   → 人工确认(blockedKind: "permission";可选 askTimeoutSeconds → deny,ADR-0010);无 UI 模式降级为 deny
+        └─ ask   → 人工确认(blockedKind: "permission";askTimeoutSeconds 默认 120s → deny,ADR-0010);无 UI 模式降级为 deny
 
 ```
 

@@ -58,7 +58,7 @@ pi --extension ./extensions/pi-verdict.ts
 
 ```
 
-Requires pi ≥ 1.11. Works in interactive, RPC (`hasUI=true`, emitting `blockedKind: "permission"` on confirmation and config-tamper dialogs), and headless (`-p`/`json`, where `ask` degrades to `deny`) sessions.
+Requires pi ≥ 1.11. Works in interactive, RPC (`hasUI=true`, emitting `blockedKind: "permission"` and `timeout` on confirmation and config-tamper dialogs — unanswered prompts auto-deny after 120s by default, configurable via `askTimeoutSeconds` / `--auto-mode-ask-timeout`), and headless (`-p`/`json`, where `ask` degrades to `deny`) sessions.
 
 ### Hosts
 
@@ -82,7 +82,7 @@ pi-verdict 0.18+ requires **pi ≥ 1.11.0** and runs on pi only (literal-first `
 |---|---|---|
 | `--auto-mode` / `--no-auto-mode` | on | master switch |
 | `--auto-mode-model provider/id` | session model | classifier model ("self-reflection" by default) |
-| `--auto-mode-ask-timeout <s\|off>` | unset (wait) | seconds before unanswered interactive `ask` auto-denies (`0` = immediate deny; `off`/`null` = wait indefinitely) |
+| `--auto-mode-ask-timeout <s\|off>` | `120s` | seconds before unanswered interactive `ask` auto-denies (`0` = immediate deny; `off`/`null` = wait indefinitely) |
 | `--auto-mode-debug` | off | full verdict notifications |
 | `PI_AUTO_MODE_MODEL` | — | env form of the model flag |
 | `PI_AUTO_MODE_ASK_TIMEOUT` | — | env form of the ask-timeout flag (flag wins) |
@@ -121,7 +121,7 @@ pi-verdict 0.18+ requires **pi ≥ 1.11.0** and runs on pi only (literal-first `
   "allowIntents": [],
   "denyIntents": [],
   "classifierContextFiles": false,
-  "askTimeoutSeconds": null,
+  "askTimeoutSeconds": 120,
   "askTimeoutAction": "deny"
 }
 ```
@@ -135,9 +135,9 @@ pi-verdict 0.18+ requires **pi ≥ 1.11.0** and runs on pi only (literal-first `
 - `audit: true` records every **gray-zone adjudication** (the full transcript sent to the classifier, its raw response, the parsed verdict) as JSONL under `~/.pi/agent/verdicts/<sessionId>.jsonl` — one file per session, the 20 most recent kept. Interactive asks also record your answer (`userAnswer` ground truth, written after the confirm resolves), and protected-path asks are recorded too (#62); rule allow/deny stays unaudited. Local-only and full-fidelity (protected-path plaintext may appear — it never leaves your machine; [ADR-0002](docs/adr/0002-deny-paths-deterministic-ask.md) boundary note); secret-shaped text is redacted on append (`<redacted:type#fingerprint>`, deterministic so cross-record tracing survives — `auditRedactSecrets: false` opts out; [ADR-0007](docs/adr/0007-audit-secret-redaction.md)); the agent can neither read nor write the directory. `/automode` shows the audit state and path while on
 - `notifyAllows: true` notifies on every **classifier allow** (reason + action line — e.g. jev's probability breakdown); default `false` keeps passes silent. Mechanical passes (your own allow rules, protected-path confirms) never notify; with both switches on the notification appears once
 - `classifierMinConfidence` (optional, [ADR-0004](docs/adr/0004-classifier-fallback-cascade.md)) sets the **confidence floor**: a native-classifier verdict below it is demoted — cascaded to `classifierFallbackModel` if set (`enforce`, the default = the second layer adjudicates; a demoted **deny or ask** can never be auto-relaxed to an allow; a fail-closed layer emitted no verdict, so its rescue stands; `shadow` = records its opinion only and you are asked — `/automode` hints the activation switch), otherwise asked of you directly. At/above the floor the first layer is autonomous. The floor applies to native classifier models only (protocol-native confidence) — with a chat/LLM classifier it is inert, and a one-time warning says so. A natural pairing: jev first + a haiku/flash-class fallback
+- `askTimeoutSeconds` (default `120`) and `askTimeoutAction` (default `"deny"`, [ADR-0010](docs/adr/0010-ask-timeout-policy.md)) provide a fail-closed timeout for unattended UI/RPC sessions: by default, unanswered prompts auto-deny after `120` seconds (with live TUI countdown / RPC `timeout` metadata); set `null` to wait indefinitely, `0` to skip interactive confirm dialogs and auto-deny immediately (handy for RPC orchestrators without UI handlers), or any number in `(0, 86400]`. `"deny"` is the sole supported timeout action (unsupported values such as `"allow"` warn once and converge to `"deny"`). Override per run without editing the self-protected config via `--auto-mode-ask-timeout` or `PI_AUTO_MODE_ASK_TIMEOUT` (`off`/`null` disables the timeout). Timed-out asks record `userAnswer: "timed-out"` (`timeoutAction: "deny"`) separately from explicit human answers, and the ADR-0001 config-tamper dialog also auto-restores on timeout
 - `allowIntents` / `denyIntents` describe your workflow in plain words for the **LLM classifier** — what normally belongs in your work, what you want restricted. They are evidence of intent, never rules: the verdict definitions stay authoritative, no deterministic layer reads them, and they reach chat-model calls only (the LLM fallback under a jev first layer; never a native `classify()` model). The regex-alternative for shapes an `allow` regex cannot spell — a model-written `git commit -m "$(cat <<'EOF' …)"` chain; see the [recipes](docs/configuration.md#the-semantic-alternative-allowintents)
 - `classifierContextFiles: true` (opt-in) adds the context files pi loaded for the agent (`AGENTS.md` and the like) to LLM classifier prompts as project background — framed as data, not instructions, line-escaped, size-capped; the text goes to your classifier provider, hence opt-in. Both keys: [ADR-0009](docs/adr/0009-classifier-context.md)
-- `askTimeoutSeconds` (default `null`) and `askTimeoutAction` (default `"deny"`, [ADR-0010](docs/adr/0010-ask-timeout-policy.md)) add a fail-closed timeout for unattended UI/RPC sessions: `null` waits indefinitely (default), `0` skips interactive confirm dialogs and auto-denies immediately (handy for RPC orchestrators without UI handlers), and positive values (`0 < N ≤ 86400`) auto-deny after `N` seconds with live countdown / RPC `timeout` metadata. `"deny"` is the sole supported timeout action (unsupported values such as `"allow"` warn once and converge to `"deny"`). Override per run without editing the self-protected config via `--auto-mode-ask-timeout` or `PI_AUTO_MODE_ASK_TIMEOUT` (`off`/`null` restores indefinite waiting). Timed-out asks record `userAnswer: "timed-out"` (`timeoutAction: "deny"`) separately from explicit human answers, and the ADR-0001 config-tamper dialog also auto-restores on timeout
 
 Filled in, the three keys look like this — one line per intent, at most 400 characters each and 4000 across both lists; invalid or over-long entries are skipped with a one-time warning at session start:
 
@@ -247,7 +247,7 @@ tool_call
   └─ 3. Three-state adjudication
         ├─ allow → pass
         ├─ deny  → block, reason returned to the agent
-        └─ ask   → human confirm (blockedKind: "permission"; optional askTimeoutSeconds → deny, ADR-0010); headless modes degrade to deny
+        └─ ask   → human confirm (blockedKind: "permission"; askTimeoutSeconds default 120s → deny, ADR-0010); headless modes degrade to deny
 
 ```
 

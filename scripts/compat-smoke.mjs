@@ -659,7 +659,9 @@ async function main() {
 					verdictConfig: approve ? { classifierContextFiles: true } : {},
 					toolCalls: ({ cwd }) => [{ id: "c1", name: "bash", args: { command: `printf ok > ${JSON.stringify(path.join(cwd, "rpc.txt"))}` } }],
 				}, async ({ cwd, run, stubRecords }) => {
-					assert.ok(run.records.some((r) => r.type === "extension_ui_request" && r.method === "confirm"), "expected RPC confirm request");
+					const confirmReq = run.records.find((r) => r.type === "extension_ui_request" && r.method === "confirm");
+					assert.ok(confirmReq, "expected RPC confirm request");
+					assert.equal(confirmReq.timeout, 120_000, `expected default 120s (120000ms) timeout in RPC confirm frame, got ${confirmReq.timeout}`);
 					assert.equal(fs.existsSync(path.join(cwd, "rpc.txt")), approve);
 					if (approve) {
 						const clsReqs = JSON.stringify(stubRecords.filter((r) => r.kind === "chat-classifier"));

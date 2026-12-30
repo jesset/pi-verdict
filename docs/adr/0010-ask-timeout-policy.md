@@ -19,16 +19,17 @@ Previously, the only ways to prevent hangs were either running in a non-interact
 ## Decision
 
 1. **Fail-closed only (`deny` is the sole supported timeout action).** When an interactive `ask` times out without a human response, the gate blocks the call (`deny`). Automatic approval on timeout (`"allow"`) is **explicitly rejected**: silence must never become consent, and automatic timeout approval would allow adversarial or risky actions that triggered `ask` (including `denyPaths` and `#71` demoted-negative-verdict carve-outs) to execute simply because the operator stepped away.
-2. **Orthogonal two-key config schema (100% backward-compatible defaults):**
-   - `askTimeoutSeconds: number | null` (default `null` = wait indefinitely, preserving existing interactive behavior). Accepts finite numbers in `[0, 86400]` (up to 24 hours).
+2. **Orthogonal two-key config schema with fail-closed out-of-the-box default (120s):**
+   - `askTimeoutSeconds: number | null` (default `120` = auto-deny after 2 minutes without a response). Accepts `null` or finite numbers in `[0, 86400]` (up to 24 hours).
+     - `null` disables the timeout and waits indefinitely for human confirmation.
      - `0` skips the confirmation dialog entirely and auto-denies immediately — serving as an immediate non-interactive ask-to-deny switch for RPC clients without UI handlers.
      - `> 0` waits up to that duration before auto-denying.
-     - Invalid values skip into the one-shot `session_start` warning channel and fall back safely to `null`.
-   - `askTimeoutAction: "deny"` (default `"deny"`). Kept orthogonal to `askTimeoutSeconds` so the schema stays self-explanatory and cleanly extensible without conflating timeout enablement (`null`) with timeout policy. Currently `"deny"` is the only valid value; any other value (including `"allow"`) skips into the one-shot `session_start` warning channel and converges safely to `"deny"`.
+     - Missing keys in existing configs inherit the `120` default; invalid values skip into the one-shot `session_start` warning channel and fall back safely to `120`.
+   - `askTimeoutAction: "deny"` (default `"deny"`). Kept orthogonal to `askTimeoutSeconds` so the schema stays self-explanatory and cleanly extensible without conflating timeout duration/disablement (`null`) with timeout policy. Currently `"deny"` is the only valid value; any other value (including `"allow"`) skips into the one-shot `session_start` warning channel and converges safely to `"deny"`.
 3. **Per-run automation entry point (CLI flag + env override):**
    - `--auto-mode-ask-timeout <seconds|off|null>` and `PI_AUTO_MODE_ASK_TIMEOUT` override `askTimeoutSeconds` for a single run without hand-editing the self-protected `pi-verdict.json`.
-   - Precedence matches `--auto-mode-model`: CLI flag > env var > config `askTimeoutSeconds` > `null`.
-   - `"off"`, `"null"`, or `"none"` (case-insensitive) explicitly resets the session to indefinite waiting (`null`), allowing an interactive session to override a persistent config timeout.
+   - Precedence matches `--auto-mode-model`: CLI flag > env var > config `askTimeoutSeconds` > `120`.
+   - `"off"`, `"null"`, or `"none"` (case-insensitive) explicitly sets the session to indefinite waiting (`null`), overriding the 120s default or any persistent config timeout.
    - Invalid override values emit a one-shot warning and fall through to the next precedence level.
 4. **Race-free timeout attribution while keeping `confirm` RPC compatibility:**
    - The gate keeps `ctx.ui.confirm()` (preserving `method: "confirm"` for existing RPC clients) and drives expiration via an extension-owned `AbortController` linked to `ctx.signal`, passing `{ blockedKind: "permission", signal: ac.signal, timeout: timeoutMs }` to the host.
@@ -46,14 +47,14 @@ Previously, the only ways to prevent hangs were either running in a non-interact
 ## Considered alternatives
 
 - **Supporting `askTimeoutAction: "allow"` (even with carve-outs for `denyPaths` and `#71`)**: rejected. Even scoped to ordinary gray-zone asks, turning operator absence into execution permission violates Principle 1 ("uncertainty → friction, never permission") and creates a prompt-injection window whenever the operator steps away. Predictable asks should be trimmed explicitly via user `allow` rules, `ignoreTools`, or `allowIntents` (ADR-0009), rather than auto-approved on silence.
-- **Defaulting to a built-in non-null timeout (e.g., 60s → deny)**: rejected. Stepping away from an interactive terminal for a couple of minutes is routine; silently introducing a default timeout would break existing interactive workflows. Leaving `askTimeoutSeconds: null` by default while defaulting `askTimeoutAction` to `"deny"` preserves backward compatibility and remains fail-closed the moment a user opts into a timeout.
+- **Defaulting `askTimeoutSeconds` to `null` (indefinite wait by default)**: rejected. Leaving hangs as the default forces every unattended TUI or RPC automation setup to discover and configure an opt-in key before gaining anti-stall protection. A 120-second default gives interactive users two full minutes to notice and answer a prompt while guaranteeing fail-closed recovery on unattended runs; users who prefer indefinite waiting can set `askTimeoutSeconds: null` in config or pass `--auto-mode-ask-timeout off`.
 - **Single key conflating timeout disablement and action (`askTimeoutPolicy: "deny" | null` + separate duration)**: rejected. Setting policy to `null` alongside a non-null duration creates a silently inert key combination, violating the "inert configuration must surface" discipline.
 - **Switching `ask` dialogs from `ctx.ui.confirm` to `ctx.ui.select`**: unnecessary under fail-closed-only semantics and would break RPC clients expecting `method: "confirm"` frames.
 - **Leaving the ADR-0001 `PROTECTED CONFIG CHANGED` dialog untimed**: rejected. An unattended automation run that configures an ask timeout should not hang indefinitely on a config-tamper prompt when the safe fail-closed disposal (restore + fail-closed) is already defined by ADR-0001.
 
 ## Consequences
 
-- Unattended TUI sessions and non-interactive RPC clients gain a fail-closed escape hatch (`askTimeoutSeconds` in config or `--auto-mode-ask-timeout` / `PI_AUTO_MODE_ASK_TIMEOUT` per run, including `0` for immediate deny) without weakening any security layer.
-- Default behavior for users who set nothing is byte-identical to prior releases.
+- Unattended TUI sessions and non-interactive RPC clients gain fail-closed anti-stall protection out of the box (`120s → deny` by default), with `askTimeoutSeconds: null` or `--auto-mode-ask-timeout off` available whenever indefinite waiting is preferred, and `0` for immediate deny without opening dialogs.
+- Existing interactive users who do not configure `askTimeoutSeconds` now see a 120-second countdown on ask and config-tamper dialogs; explicit human answers still resolve identically before expiration.
 - `AuditRecord.userAnswer` expands from `"allowed" | "declined"` to `"allowed" | "declined" | "timed-out"`, with optional `timeoutAction?: "deny"` on timed-out records; analysis scripts filtering `userAnswer === "allowed"` or `"declined"` continue to measure genuine human decisions.
 - Because `pi-verdict` guards its own config (ADR-0001), the CLI flag and environment variable let external launchers and automation scripts set per-run timeouts without touching `~/.pi/agent/config/pi-verdict.json`.
