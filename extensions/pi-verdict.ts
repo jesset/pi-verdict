@@ -56,11 +56,16 @@
  *                                   suffix (pi-native --model syntax; default off
  *                                   = thinking explicitly disabled)
  *   PI_AUTO_MODE_MODEL             env-var form of the above
+ *   --auto-mode-ask-timeout <s|off> seconds to wait on interactive ask before
+ *                                   auto-denying (default: 120; 0 = immediate deny;
+ *                                   off/null = wait indefinitely; overrides config)
+ *   PI_AUTO_MODE_ASK_TIMEOUT       env-var form of the above (flag wins)
  *   --auto-mode-debug              notify on every verdict (incl. allows)
  *   PI_AUTO_MODE_DEBUG=1           env-var form of the above (kept for compat)
  *   <agentDir>/config/pi-verdict.json   user rules: { allow: [regex], deny: [regex],
  *                                   denyPaths: [path], builtinDenyFloor,
- *                                   classifierModel, toggleShortcut }
+ *                                   classifierModel, toggleShortcut,
+ *                                   askTimeoutSeconds, askTimeoutAction }
  *                                   match target: bash = full command string /
  *                                   file tools = absolute path; new session applies;
  *                                   protected by the self-protection layer (the
@@ -558,6 +563,58 @@ function resolveToggleShortcut(raw: unknown): { key: string | null; warning: str
 	return { key: s, warning: null };
 }
 
+/** ADR-0010: fail-closed timeout policy for interactive ask prompts. Currently
+ *  only "deny" is supported; kept orthogonal to askTimeoutSeconds so timeout
+ *  enablement (seconds vs null) stays separate from the timeout action. */
+export type AskTimeoutAction = "deny";
+/** Default interactive ask timeout in seconds (ADR-0010). Explicit null / "off"
+ *  disables the timeout and waits indefinitely. */
+export const DEFAULT_ASK_TIMEOUT_SECONDS = 120;
+/** Upper bound for askTimeoutSeconds (24h, well below Node/Bun's 32-bit signed
+ *  setTimeout limit of ~24.8 days). */
+export const MAX_ASK_TIMEOUT_SECONDS = 86_400;
+const ASK_TIMEOUT_NUM_RE = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+
+/** Format an ask timeout duration cleanly for dialog copy and status lines. */
+export function formatAskTimeoutSeconds(seconds: number): string {
+	return `${Number.isInteger(seconds) ? seconds : Number(seconds.toFixed(3))}s`;
+}
+
+/** Parse a CLI flag / env override for askTimeoutSeconds: non-negative finite
+ *  seconds within [0, MAX_ASK_TIMEOUT_SECONDS], or "off"/"null"/"none" to force
+ *  indefinite waiting (null) over a persistent config timeout. */
+export function parseAskTimeoutOverride(raw: string): { ok: true; seconds: number | null } | { ok: false } {
+	const s = raw.trim();
+	if (!s) return { ok: false };
+	const lower = s.toLowerCase();
+	if (lower === "null" || lower === "off" || lower === "none") return { ok: true, seconds: null };
+	if (!ASK_TIMEOUT_NUM_RE.test(s)) return { ok: false };
+	const n = Number(s);
+	if (!Number.isFinite(n) || n < 0 || n > MAX_ASK_TIMEOUT_SECONDS) return { ok: false };
+	return { ok: true, seconds: n };
+}
+
+/** Resolve effective askTimeoutSeconds with precedence: flag > env > config (default 120).
+ *  Invalid flag/env overrides emit a diagnostic warning and fall through safely. */
+export function resolveAskTimeout(
+	flagRaw: string | undefined,
+	envRaw: string | undefined,
+	configSeconds: number | null,
+): { seconds: number | null; warning: string | null } {
+	const warnings: string[] = [];
+	if (flagRaw !== undefined) {
+		const parsed = parseAskTimeoutOverride(flagRaw);
+		if (parsed.ok) return { seconds: parsed.seconds, warning: null };
+		warnings.push(`invalid --auto-mode-ask-timeout ${JSON.stringify(flagRaw)} (expected seconds 0..${MAX_ASK_TIMEOUT_SECONDS}, or "off"/"null") — ignored`);
+	}
+	if (envRaw !== undefined && envRaw.trim() !== "") {
+		const parsed = parseAskTimeoutOverride(envRaw);
+		if (parsed.ok) return { seconds: parsed.seconds, warning: warnings.length > 0 ? warnings.join("; ") : null };
+		warnings.push(`invalid PI_AUTO_MODE_ASK_TIMEOUT ${JSON.stringify(envRaw)} (expected seconds 0..${MAX_ASK_TIMEOUT_SECONDS}, or "off"/"null") — ignored`);
+	}
+	return { seconds: configSeconds, warning: warnings.length > 0 ? warnings.join("; ") : null };
+}
+
 interface UserRules {
 	allow: RegExp[];
 	deny: RegExp[];
@@ -604,9 +661,16 @@ interface UserRules {
 	 *  the like) into LLM classifier prompts as project background. Default off —
 	 *  opt-in: the text leaves the machine for the classifier provider. */
 	classifierContextFiles: boolean;
+	/** ADR-0010: seconds to wait on interactive ask prompts before applying
+	 *  askTimeoutAction (default 120; 0 = immediate deny without showing a dialog;
+	 *  null = wait indefinitely). */
+	askTimeoutSeconds: number | null;
+	/** ADR-0010: action taken when an interactive ask times out. Fail-closed only:
+	 *  "deny" is the sole supported value; invalid values warn and converge to "deny". */
+	askTimeoutAction: AskTimeoutAction;
 }
 
-const EMPTY_RULES: UserRules = { allow: [], deny: [], denyPaths: [], ignoreTools: [], builtinDenyFloor: true, classifierModel: null, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, audit: false, notifyAllows: false, classifierMinConfidence: null, classifierFallbackModel: null, classifierFallbackMode: "enforce", auditRedactSecrets: true, allowIntents: [], denyIntents: [], classifierContextFiles: false };
+const EMPTY_RULES: UserRules = { allow: [], deny: [], denyPaths: [], ignoreTools: [], builtinDenyFloor: true, classifierModel: null, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, audit: false, notifyAllows: false, classifierMinConfidence: null, classifierFallbackModel: null, classifierFallbackMode: "enforce", auditRedactSecrets: true, allowIntents: [], denyIntents: [], classifierContextFiles: false, askTimeoutSeconds: DEFAULT_ASK_TIMEOUT_SECONDS, askTimeoutAction: "deny" };
 
 /** This module's own file location (import.meta.url resolved; null = unresolvable). */
 const OWN_FILE_PATH: string | null = (() => {
@@ -683,6 +747,8 @@ const USER_CONFIG_TEMPLATE = `${JSON.stringify({
 	allowIntents: [],
 	denyIntents: [],
 	classifierContextFiles: false,
+	askTimeoutSeconds: DEFAULT_ASK_TIMEOUT_SECONDS,
+	askTimeoutAction: "deny",
 }, null, 2)}\n`;
 
 /** ADR-0009: one intent declaration is a single line of prose; longer entries are
@@ -709,7 +775,7 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 			} catch { /* 只读环境静默跳过 */ }
 			return { rules: EMPTY_RULES, skipped: [], shortcutWarning: null };
 		}
-		let raw: { allow?: unknown; deny?: unknown; denyPaths?: unknown; ignoreTools?: unknown; builtinDenyFloor?: unknown; classifierModel?: unknown; toggleShortcut?: unknown; audit?: unknown; notifyAllows?: unknown; classifierFallbackModel?: unknown; classifierFallbackConfidence?: unknown; classifierMinConfidence?: unknown; classifierFallbackMode?: unknown; codemodeNestedCalls?: unknown; auditRedactSecrets?: unknown; allowIntents?: unknown; denyIntents?: unknown; classifierContextFiles?: unknown };
+		let raw: { allow?: unknown; deny?: unknown; denyPaths?: unknown; ignoreTools?: unknown; builtinDenyFloor?: unknown; classifierModel?: unknown; toggleShortcut?: unknown; audit?: unknown; notifyAllows?: unknown; classifierFallbackModel?: unknown; classifierFallbackConfidence?: unknown; classifierMinConfidence?: unknown; classifierFallbackMode?: unknown; codemodeNestedCalls?: unknown; auditRedactSecrets?: unknown; allowIntents?: unknown; denyIntents?: unknown; classifierContextFiles?: unknown; askTimeoutSeconds?: unknown; askTimeoutAction?: unknown };
 		try {
 			raw = JSON.parse(fs.readFileSync(p, "utf8")) as typeof raw;
 		} catch (err) {
@@ -783,6 +849,20 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 		const allowIntents = intents("allowIntents", raw.allowIntents);
 		const denyIntents = intents("denyIntents", raw.denyIntents);
 		if (raw.classifierContextFiles !== undefined && typeof raw.classifierContextFiles !== "boolean") skipped.push(`classifierContextFiles: ${JSON.stringify(raw.classifierContextFiles)}`);
+		// ADR-0010: orthogonal ask timeout config (duration + fail-closed action).
+		// Missing key defaults to DEFAULT_ASK_TIMEOUT_SECONDS (120); explicit null
+		// waits indefinitely; invalid values skip into the one-shot warning channel
+		// and converge safely (askTimeoutSeconds → 120, askTimeoutAction → "deny").
+		const askTimeoutRaw = raw.askTimeoutSeconds;
+		const askTimeoutOk = typeof askTimeoutRaw === "number" && Number.isFinite(askTimeoutRaw) && askTimeoutRaw >= 0 && askTimeoutRaw <= MAX_ASK_TIMEOUT_SECONDS;
+		if (askTimeoutRaw !== undefined && askTimeoutRaw !== null && !askTimeoutOk) {
+			skipped.push(`askTimeoutSeconds: ${JSON.stringify(askTimeoutRaw)} (expected null or seconds 0..${MAX_ASK_TIMEOUT_SECONDS})`);
+		}
+		const askTimeoutSeconds = askTimeoutRaw === null ? null : askTimeoutOk ? askTimeoutRaw : DEFAULT_ASK_TIMEOUT_SECONDS;
+		const askActionRaw = raw.askTimeoutAction;
+		if (askActionRaw !== undefined && askActionRaw !== "deny") {
+			skipped.push(`askTimeoutAction: ${JSON.stringify(askActionRaw)} (only "deny" is supported)`);
+		}
 		return {
 			rules: {
 				allow: compile(raw.allow),
@@ -801,6 +881,8 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 				allowIntents,
 				denyIntents,
 				classifierContextFiles: raw.classifierContextFiles === true,
+				askTimeoutSeconds,
+				askTimeoutAction: "deny",
 			},
 			skipped,
 			shortcutWarning: shortcut.warning,
@@ -2543,8 +2625,11 @@ export interface AuditRecord {
 	source: "model" | "fail-closed" | "protected-path";
 	degraded: boolean;
 	/** #62 ground truth: the user's answer to an interactive ask confirm. Present only
-	 *  on records whose confirm actually ran; headless/degraded asks omit it. */
-	userAnswer?: "allowed" | "declined";
+	 *  on records whose interactive ask ran; headless/degraded asks omit it.
+	 *  ADR-0010: "timed-out" keeps unattended timeout denials separate from human declines. */
+	userAnswer?: "allowed" | "declined" | "timed-out";
+	/** ADR-0010: applied timeout policy when userAnswer === "timed-out" (absent on human answers). */
+	timeoutAction?: AskTimeoutAction;
 	/** #62: ISO timestamp of the confirm resolution; `ts` stays adjudication time. */
 	answeredAt?: string;
 	/** #90: the call's id — `<parent id>/<n>` for nested calls (codemode scripts).
@@ -3090,6 +3175,7 @@ export interface AutoModeDeps {
 export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	pi.registerFlag("auto-mode", { description: "Enable Auto Mode (rules + model classifier gating for tool calls)", type: "boolean", default: true });
 	pi.registerFlag("auto-mode-model", { description: "Classifier model as provider/id[:thinking] (pi --model syntax; default: inherit session model)", type: "string" });
+	pi.registerFlag("auto-mode-ask-timeout", { description: `Seconds to wait on interactive ask before auto-denying (default: ${DEFAULT_ASK_TIMEOUT_SECONDS}; 0 = immediate deny; off/null = wait indefinitely)`, type: "string" });
 	pi.registerFlag("auto-mode-debug", { description: "Notify every verdict incl. allows", type: "boolean", default: false });
 
 	let enabled = pi.getFlag("auto-mode") !== false;
@@ -3097,6 +3183,56 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	// 会话态与门禁完整性监视:复位清单各归 SessionState.reset / IntegrityWatch.startSession
 	const state = new SessionState(buildProtectedSet(agentDirPath(), OWN_FILE_PATH), undefined, agentDirPath());
 	const integrity = new IntegrityWatch(state.prot.watchBases);
+	let warnedAskTimeoutOverride = false;
+
+	/** ADR-0010: resolve effective askTimeoutSeconds (flag > env > config > null) and
+	 *  surface any invalid override once per session. */
+	function effectiveAskTimeout(ctx: ExtensionContext): number | null {
+		const rawFlag = pi.getFlag("auto-mode-ask-timeout");
+		const flagStr = typeof rawFlag === "string" ? rawFlag : undefined;
+		const resolved = resolveAskTimeout(flagStr, process.env.PI_AUTO_MODE_ASK_TIMEOUT, state.userRules.askTimeoutSeconds);
+		if (resolved.warning && !warnedAskTimeoutOverride) {
+			warnedAskTimeoutOverride = true;
+			ctx.ui.notify(`pi-verdict: ${resolved.warning}`, "warning");
+		}
+		return resolved.seconds;
+	}
+
+	/** ADR-0010: invoke an interactive UI dialog with race-free timeout attribution.
+	 *  When timeoutSeconds > 0, passes the exact `timeout` to the host (live TUI
+	 *  countdown and accurate RPC extension_ui_request timeout) while firing an
+	 *  extension-owned AbortController slightly earlier so libuv resolves the timeout
+	 *  deterministically with `timedOut: true` before the host's own timer — separating
+	 *  unattended timeouts from explicit user decline / Esc / ctx.signal aborts. */
+	async function runTimedDialog<T>(
+		timeoutSeconds: number | null,
+		parentSignal: AbortSignal | undefined,
+		invoke: (opts: { blockedKind: "permission"; signal?: AbortSignal; timeout?: number }) => Promise<T>,
+	): Promise<{ value: T | undefined; timedOut: boolean; aborted: boolean }> {
+		if (parentSignal?.aborted) return { value: undefined, timedOut: false, aborted: true };
+		if (timeoutSeconds === null) {
+			const opts = parentSignal ? { blockedKind: "permission" as const, signal: parentSignal } : { blockedKind: "permission" as const };
+			const value = await invoke(opts);
+			return { value, timedOut: false, aborted: Boolean(parentSignal?.aborted) };
+		}
+		const timeoutMs = Math.max(1, Math.round(timeoutSeconds * 1000));
+		const guardMs = Math.min(50, Math.floor(timeoutMs / 4));
+		const ac = new AbortController();
+		let timedOut = false;
+		const onParentAbort = () => ac.abort();
+		parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+		const timer = setTimeout(() => {
+			timedOut = true;
+			ac.abort();
+		}, Math.max(1, timeoutMs - guardMs));
+		try {
+			const value = await invoke({ blockedKind: "permission", signal: ac.signal, timeout: timeoutMs });
+			return { value, timedOut: timedOut && !parentSignal?.aborted, aborted: Boolean(parentSignal?.aborted) };
+		} finally {
+			clearTimeout(timer);
+			parentSignal?.removeEventListener("abort", onParentAbort);
+		}
+	}
 
 	/** 篡改处置呈现:还原 + fail-closed 的本地通知(含文件清单与原因) */
 	function presentTamper(changed: Array<{ file: string; kind: WatchKind }>, ctx: ExtensionContext, cause: string): { block: true; reason: string } {
@@ -3105,12 +3241,17 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 		return { block: true, reason: blockedReason("tamper", r.reason) };
 	}
 
+	type PresentationResult = {
+		block?: { block: true; reason: string };
+		askOutcome?: "allowed" | "declined" | "timed-out";
+	};
+
 	/** Verdict → UI (the extension's single presentation point): presentation keys on
 	 *  source alone — the degraded context is implicit in the protected-path deny
-	 *  wording. Byte-identical with the pre-refactor wording; protected-path
-	 *  notifications never carry path plaintext or the action line
-	 *  (ADR-0002 story 11:通知与 block reason 回流 agent context)。 */
-	async function presentVerdict(v: Verdict, action: string, ctx: ExtensionContext): Promise<{ block: true; reason: string } | undefined> {
+	 *  wording. Byte-identical with the pre-refactor wording when no ask timeout is
+	 *  active; protected-path notifications never carry path plaintext or the action
+	 *  line (ADR-0002 story 11:通知与 block reason 回流 agent context)。 */
+	async function presentVerdict(v: Verdict, action: string, ctx: ExtensionContext): Promise<PresentationResult> {
 		if (v.verdict === "allow") {
 			// #60 (CONTEXT.md 通知): classifier allows surface via notifyAllows OR
 			// debug — exactly one notification either way; mechanical passes
@@ -3123,37 +3264,88 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 			} else if (state.userRules.notifyAllows && v.source === "classifier") {
 				ctx.ui.notify(`🛡️ allow (classifier): ${v.reason}\n  ${action}`, "info");
 			}
-			return undefined;
+			return {};
 		}
 		if (v.verdict === "deny") {
 			if (v.source === "protected-path") {
 				// 无 action 行:action 串可内嵌被触路径,通知不得携带受保护路径明文
 				ctx.ui.notify(`🛡️ Auto Mode blocked (non-interactive, protected-path ask→deny): ${v.reason}`, "warning");
-				return { block: true, reason: blockedReason("protected-path", `ask degraded to block in non-interactive mode: ${v.reason}`) };
+				return { block: { block: true, reason: blockedReason("protected-path", `ask degraded to block in non-interactive mode: ${v.reason}`) } };
 			}
 			if (v.source === "fail-closed") {
 				ctx.ui.notify(`🛡️ Auto Mode blocked: ${v.reason}\n  ${action}`, "warning");
-				return { block: true, reason: blockedReason("fail-closed", v.reason) };
+				return { block: { block: true, reason: blockedReason("fail-closed", v.reason) } };
 			}
 			if (v.source === "rule") {
 				ctx.ui.notify(`🛡️ Auto Mode blocked: ${v.reason}\n  ${action}`, "warning");
-				return { block: true, reason: blockedReason("rule", v.reason) };
+				return { block: { block: true, reason: blockedReason("rule", v.reason) } };
 			}
 			ctx.ui.notify(`🛡️ Auto Mode blocked: ${v.reason}\n  ${action}`, "warning");
-			return { block: true, reason: blockedReason("classifier", v.reason) };
+			return { block: { block: true, reason: blockedReason("classifier", v.reason) } };
 		}
 		// ask → 人工确认;非交互已在管线内降级,能走到这里的必有 UI
-		if (v.source === "protected-path") {
-			const ok = await ctx.ui.confirm("🛡️ Auto Mode: protected path", `${action}\n\n${v.reason}\n\nProtected path: ${v.detail ?? "(see pi-verdict.json)"}\n\nAllow this access?`, { blockedKind: "permission" });
-			if (ok) {
+		const timeoutSeconds = effectiveAskTimeout(ctx);
+		const isProtectedPath = v.source === "protected-path";
+		if (timeoutSeconds === 0) {
+			// ADR-0010: immediate auto-deny without opening a dialog (useful for non-UI RPC clients).
+			if (isProtectedPath) {
+				// Zero path plaintext leakage (ADR-0002): omit action line and v.detail
+				ctx.ui.notify(`🛡️ Auto Mode blocked (ask auto-denied, askTimeoutSeconds=0, protected-path): ${v.reason}`, "warning");
+				return {
+					block: { block: true, reason: blockedReason("ask-timeout", `protected-path ask auto-denied immediately (askTimeoutSeconds=0): ${v.reason}`) },
+					askOutcome: "timed-out",
+				};
+			}
+			ctx.ui.notify(`🛡️ Auto Mode blocked (ask auto-denied, askTimeoutSeconds=0): ${v.reason}\n  ${action}`, "warning");
+			return {
+				block: { block: true, reason: blockedReason("ask-timeout", `ask auto-denied immediately (askTimeoutSeconds=0): ${v.reason}`) },
+				askOutcome: "timed-out",
+			};
+		}
+		const dur = timeoutSeconds !== null ? formatAskTimeoutSeconds(timeoutSeconds) : null;
+		const timeoutNote = dur ? ` (No response in ${dur} → auto-deny)` : "";
+		if (isProtectedPath) {
+			const res = await runTimedDialog(timeoutSeconds, ctx.signal, (opts) =>
+				ctx.ui.confirm(
+					"🛡️ Auto Mode: protected path",
+					`${action}\n\n${v.reason}\n\nProtected path: ${v.detail ?? "(see pi-verdict.json)"}\n\nAllow this access?${timeoutNote}`,
+					opts,
+				));
+			if (res.value === true) {
 				// debug notify 不带 action 行:同上,通知不得携带受保护路径明文
 				if (debug) ctx.ui.notify("🛡️ allow (protected-path confirm)", "info");
-				return undefined;
+				return { askOutcome: "allowed" };
 			}
-			return { block: true, reason: blockedReason("user-declined", "user declined protected-path access") };
+			if (res.timedOut && dur) {
+				ctx.ui.notify(`🛡️ Auto Mode blocked (ask timed out after ${dur}, protected-path): ${v.reason}`, "warning");
+				return {
+					block: { block: true, reason: blockedReason("ask-timeout", `user did not respond to protected-path confirmation within ${dur}: ${v.reason}`) },
+					askOutcome: "timed-out",
+				};
+			}
+			return {
+				block: { block: true, reason: blockedReason("user-declined", "user declined protected-path access") },
+				askOutcome: "declined",
+			};
 		}
-		const ok = await ctx.ui.confirm("🛡️ Auto Mode confirmation", `${action}\n\nClassifier opinion: ${v.reason}\n\nAllow execution?`, { blockedKind: "permission" });
-		return ok ? undefined : { block: true, reason: blockedReason("user-declined", "user declined") };
+		const res = await runTimedDialog(timeoutSeconds, ctx.signal, (opts) =>
+			ctx.ui.confirm(
+				"🛡️ Auto Mode confirmation",
+				`${action}\n\nClassifier opinion: ${v.reason}\n\nAllow execution?${timeoutNote}`,
+				opts,
+			));
+		if (res.value === true) return { askOutcome: "allowed" };
+		if (res.timedOut && dur) {
+			ctx.ui.notify(`🛡️ Auto Mode blocked (ask timed out after ${dur}): ${v.reason}\n  ${action}`, "warning");
+			return {
+				block: { block: true, reason: blockedReason("ask-timeout", `user did not respond to confirmation within ${dur}: ${v.reason}`) },
+				askOutcome: "timed-out",
+			};
+		}
+		return {
+			block: { block: true, reason: blockedReason("user-declined", "user declined") },
+			askOutcome: "declined",
+		};
 	}
 
 	function refreshStatus(ctx: ExtensionContext) {
@@ -3190,12 +3382,14 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	// + 重建自保护基线(ADR-0001:受保护文件的会话启动快照)
 	pi.on("session_start", async (_event, ctx) => {
 		const report = state.reset(ctx.cwd);
+		warnedAskTimeoutOverride = false;
 		integrity.startSession();
 		state.audit?.prune(); // #54: converge to the AUDIT_KEEP_SESSIONS most recent files at session start
 		if (report.skipped.length > 0) {
 			ctx.ui.notify(`pi-verdict: skipped ${report.skipped.length} invalid config value(s) in config (${userConfigPath()}): ${report.skipped.join(", ")}`, "warning");
 		}
 		if (report.shortcutWarning) ctx.ui.notify(`pi-verdict: ${report.shortcutWarning}`, "warning");
+		effectiveAskTimeout(ctx); // surface invalid flag/env ask-timeout override once at session start
 		refreshStatus(ctx);
 	});
 
@@ -3235,6 +3429,15 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 			: "";
 		return `\n${state.fallback.summary(state.userRules.classifierFallbackMode)}${shadowNote}`;
 	};
+	/** Status line ask-timeout hint (ADR-0010): shown only when a timeout is active */
+	const askTimeoutHint = (ctx: ExtensionContext) => {
+		const sec = effectiveAskTimeout(ctx);
+		if (sec === null) return "";
+		const action = state.userRules.askTimeoutAction;
+		return sec === 0
+			? `\nask timeout: 0s → ${action} (immediate)`
+			: `\nask timeout: ${formatAskTimeoutSeconds(sec)} → ${action}`;
+	};
 
 	pi.registerCommand("automode", {
 		description: "Show Auto Mode status, or set it: /automode on|off|config",
@@ -3242,7 +3445,7 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 			const arg = args.trim().toLowerCase();
 			// 裸调用:只读状态展示,无副作用
 			if (arg === "") {
-				ctx.ui.notify(`${enabled ? "🛡️ Auto Mode: on" : "Auto Mode: off"}\n${denyPathsHint()}${auditHint()}${contextHint()}${fallbackHint()}\nUsage: /automode on|off|config${toggleHint()}`, "info");
+				ctx.ui.notify(`${enabled ? "🛡️ Auto Mode: on" : "Auto Mode: off"}\n${denyPathsHint()}${auditHint()}${contextHint()}${askTimeoutHint(ctx)}${fallbackHint()}\nUsage: /automode on|off|config${toggleHint()}`, "info");
 			return;
 			}
 			// config 子命令:显示配置文件路径
@@ -3508,17 +3711,29 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 		// 「用户永远无法修改配置」,与「仅用户可改」的设计初衷相悖。
 			if (ctx.hasUI && changed.every((c) => c.kind === "config")) {
 				// select 双选:选项文案即按钮(避免 confirm 固定 Yes/No 的映射歧义);
-				// 关闭对话框(Esc → undefined)无人背书,取安全侧同 Decline
-				const choice = await ctx.ui.select(
-					"🛡️ pi-verdict: PROTECTED CONFIG CHANGED",
-					[CONFIG_ACCEPT_CHOICE, CONFIG_DECLINE_CHOICE],
-					{ blockedKind: "permission" },
-				);
-				if (choice === CONFIG_ACCEPT_CHOICE) {
+				// 关闭对话框(Esc → undefined)或超时(ADR-0010)无人背书,取安全侧同 Decline
+				const askTimeout = effectiveAskTimeout(ctx);
+				if (askTimeout === 0) {
+					return presentTamper(changed, ctx, "config change auto-declined (askTimeoutSeconds=0)");
+				}
+				const tamperDur = askTimeout !== null ? formatAskTimeoutSeconds(askTimeout) : null;
+				const tamperTitle = tamperDur
+					? `🛡️ pi-verdict: PROTECTED CONFIG CHANGED (auto-restore in ${tamperDur})`
+					: "🛡️ pi-verdict: PROTECTED CONFIG CHANGED";
+				const res = await runTimedDialog(askTimeout, ctx.signal, (opts) =>
+					ctx.ui.select(tamperTitle, [CONFIG_ACCEPT_CHOICE, CONFIG_DECLINE_CHOICE], opts));
+				if (res.value === CONFIG_ACCEPT_CHOICE) {
 					integrity.rebaseline(); // 重建基线
 					ctx.ui.notify("pi-verdict: config change accepted — new baseline taken; applies to new sessions as usual", "info");
 				} else {
-					return presentTamper(changed, ctx, choice === undefined ? "config dialog dismissed" : "config change declined by user");
+					const cause = res.timedOut && tamperDur
+						? `config dialog timed out after ${tamperDur}`
+						: res.aborted
+							? "config dialog aborted"
+							: res.value === undefined
+								? "config dialog dismissed"
+								: "config change declined by user";
+					return presentTamper(changed, ctx, cause);
 				}
 			} else {
 				return presentTamper(changed, ctx, "");
@@ -3545,10 +3760,11 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 			warnedContextFiles = true;
 			ctx.ui.notify("pi-verdict: classifierContextFiles is on, but this host does not expose the context files it loads for the agent — nothing is injected", "warning");
 		}
-		// #62: an interactive ask's record is finalized here — exactly one append after the
-		// confirm, carrying the user's answer; a presentVerdict throw still lands the record
-		// (without the answer) and the error propagates unchanged. `undefined` = allowed.
-		let presented: { block: true; reason: string } | undefined;
+		// #62 / ADR-0010: an interactive ask's record is finalized here — exactly one
+		// append after resolution, carrying userAnswer ("allowed" | "declined" | "timed-out")
+		// and timeoutAction on timeouts; a presentVerdict throw still lands the record
+		// (without the answer) and the error propagates unchanged.
+		let presented: PresentationResult;
 		try {
 			presented = await presentVerdict(verdict, action, ctx);
 		} catch (err) {
@@ -3556,11 +3772,17 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 			throw err;
 		}
 		if (verdict.pendingAudit) {
-			state.audit?.append({ ...verdict.pendingAudit, userAnswer: presented === undefined ? "allowed" : "declined", answeredAt: new Date().toISOString() });
+			const userAnswer = presented.askOutcome ?? (presented.block === undefined ? "allowed" : "declined");
+			state.audit?.append({
+				...verdict.pendingAudit,
+				userAnswer,
+				...(userAnswer === "timed-out" ? { timeoutAction: state.userRules.askTimeoutAction } : {}),
+				answeredAt: new Date().toISOString(),
+			});
 			verdict.pendingAudit = undefined;
 			const lateWarning = state.audit?.drainWarning();
 			if (lateWarning) ctx.ui.notify(`pi-verdict: ${lateWarning}`, "warning");
 		}
-		return presented;
+		return presented.block;
 	});
 }

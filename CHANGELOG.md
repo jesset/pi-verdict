@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [Unreleased]
+
+### Added
+
+- **Fail-closed ask timeout policy ([ADR-0010](docs/adr/0010-ask-timeout-policy.md))**: Added an escape hatch for unattended interactive TUI sessions and RPC clients that do not respond to UI prompts:
+  - Orthogonal config keys in `pi-verdict.json` (and first-run template): `askTimeoutSeconds` (`120` default = auto-deny after 120 seconds with live TUI countdown and RPC `timeout` metadata, `null` = wait indefinitely, `0` = skip dialog and auto-deny immediately, `(0, 86400]` = custom duration; invalid values warn once and fall back to `120`) and `askTimeoutAction` (fail-closed only; `"deny"` is the sole supported value — unsupported values such as `"allow"` warn once at `session_start` and converge safely to `"deny"`).
+  - Per-run automation override via `--auto-mode-ask-timeout <seconds|off|null>` and `PI_AUTO_MODE_ASK_TIMEOUT` (precedence: flag > env > config > `120`; `off`/`null`/`none` disables the timeout for indefinite waiting without editing the self-protected config file; invalid values warn once and fall through).
+  - Applies uniformly to classifier asks, `denyPaths` (`protected-path`) asks (preserving ADR-0002 zero-plaintext-leakage guarantees in notifications and block reasons), and the ADR-0001 `PROTECTED CONFIG CHANGED` tamper dialog (which auto-restores and fail-closes on timeout).
+  - Extension-owned `AbortController` linked to `ctx.signal` keeps `ctx.ui.confirm` RPC compatibility while cleanly separating unanswered timeouts (`[auto-mode ask-timeout block]`, audit `userAnswer: "timed-out"` + `timeoutAction: "deny"`) from explicit user declines and session aborts (`userAnswer: "declined"`).
+  - `/automode` surfaces `ask timeout: <N>s → deny` (or `0s → deny (immediate)`) while active, and `scripts/compat-smoke.mjs` verifies real `pi 1.11.0` RPC timeout and immediate `0s` auto-deny behavior.
+
 ## [0.18.0] - 2026-12-23
 
 ### Breaking Changes
