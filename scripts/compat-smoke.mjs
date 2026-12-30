@@ -273,7 +273,7 @@ function runRpcPrompt(args, env, cwd, confirmAnswer) {
 				if (!line) continue;
 				const rec = JSON.parse(line);
 				records.push(rec);
-				if (rec.type === "extension_ui_request" && rec.method === "confirm") {
+				if (rec.type === "extension_ui_request" && rec.method === "confirm" && confirmAnswer !== null) {
 					child.stdin.write(`${JSON.stringify({ type: "extension_ui_response", id: rec.id, confirmed: confirmAnswer })}\n`);
 				}
 				if (rec.type === "agent_settled") {
@@ -371,6 +371,7 @@ async function withCase(root, helpers, name, opts, fn) {
 			...(opts.tools ? ["--tools", opts.tools] : []),
 			"--model",
 			"stub/stub-model",
+			...(opts.extraCliArgs ?? []),
 			...(opts.rpc ? ["--mode", "rpc"] : ["-p", "Execute once."]),
 		];
 		const childEnv = {
@@ -382,9 +383,10 @@ async function withCase(root, helpers, name, opts, fn) {
 			PROBE_LOG: probeLog,
 			NATIVE_CHOICE: opts.nativeChoice ?? "allow",
 			NATIVE_CONFIDENCE: String(opts.nativeConfidence ?? 0.9),
+			...(opts.extraEnv ?? {}),
 		};
 		const run = opts.rpc
-			? await runRpcPrompt(cliArgs, childEnv, cwd, opts.confirmAnswer ?? false)
+			? await runRpcPrompt(cliArgs, childEnv, cwd, opts.confirmAnswer === undefined ? false : opts.confirmAnswer)
 			: await runProcess(cliArgs, childEnv, cwd);
 		const stubRecords = readJsonl(stubLog);
 		const probeRecords = readJsonl(probeLog);
@@ -426,7 +428,7 @@ async function main() {
 				root,
 			);
 			assert.equal(res.code, 0, res.stderr);
-			for (const flag of ["--auto-mode", "--auto-mode-model", "--auto-mode-debug"]) {
+			for (const flag of ["--auto-mode", "--auto-mode-model", "--auto-mode-ask-timeout", "--auto-mode-debug"]) {
 				assert.ok(res.stdout.includes(flag), `missing flag ${flag} in --help output`);
 			}
 		});
@@ -667,7 +669,45 @@ async function main() {
 			}
 		});
 
-		console.log(`compat-smoke: ${passed}/8 checks passed`);
+		await check("9. RPC ask timeout auto-denies unresponsive prompts and 0 skips confirm (ADR-0010)", async () => {
+			await withCase(root, helpers, "rpc-ask-timeout-unresponsive", {
+				rpc: true,
+				confirmAnswer: null, // simulate an unresponsive RPC client / absent operator
+				chatClassifier: "ask",
+				verdictConfig: { audit: true },
+				extraCliArgs: ["--auto-mode-ask-timeout", "0.4"],
+				toolCalls: ({ cwd }) => [{ id: "c1", name: "bash", args: { command: `printf bad > ${JSON.stringify(path.join(cwd, "timedout.txt"))}` } }],
+			}, async ({ cwd, agentDir, run, toolResultJson }) => {
+				const confirmReq = run.records.find((r) => r.type === "extension_ui_request" && r.method === "confirm");
+				assert.ok(confirmReq, "expected RPC confirm request");
+				assert.equal(confirmReq.timeout, 400, `expected timeout=400 in RPC frame, got ${confirmReq.timeout}`);
+				assert.equal(fs.existsSync(path.join(cwd, "timedout.txt")), false, "timed-out ask must not execute");
+				assert.ok(toolResultJson.includes("ask-timeout"), `expected ask-timeout block reason in tool result, got: ${toolResultJson}`);
+				const verdictFiles = fs.readdirSync(path.join(agentDir, "verdicts")).filter((f) => f.endsWith(".jsonl"));
+				assert.equal(verdictFiles.length, 1, "expected one verdict audit file");
+				const recs = readJsonl(path.join(agentDir, "verdicts", verdictFiles[0]));
+				assert.equal(recs[0]?.userAnswer, "timed-out");
+				assert.equal(recs[0]?.timeoutAction, "deny");
+			});
+
+			await withCase(root, helpers, "rpc-ask-timeout-zero", {
+				rpc: true,
+				confirmAnswer: null,
+				chatClassifier: "ask",
+				extraEnv: { PI_AUTO_MODE_ASK_TIMEOUT: "0" },
+				toolCalls: ({ cwd }) => [{ id: "c1", name: "bash", args: { command: `printf bad > ${JSON.stringify(path.join(cwd, "zero.txt"))}` } }],
+			}, async ({ cwd, run, toolResultJson }) => {
+				assert.equal(
+					run.records.some((r) => r.type === "extension_ui_request" && r.method === "confirm"),
+					false,
+					"askTimeoutSeconds=0 must skip confirm RPC frame",
+				);
+				assert.equal(fs.existsSync(path.join(cwd, "zero.txt")), false, "immediate ask timeout must deny");
+				assert.ok(toolResultJson.includes("ask-timeout"), `expected ask-timeout block reason, got: ${toolResultJson}`);
+			});
+		});
+
+		console.log(`compat-smoke: ${passed}/9 checks passed`);
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 	}

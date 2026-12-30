@@ -26,7 +26,7 @@ Auto Mode 门禁的启用状态:会话内存态,默认开启。有三个操作�
 
 ### 裁决审计 (verdict audit records)
 
-灰区裁决的 opt-in JSONL 决策记录(#54)。`pi-verdict.json` 的 `"audit": true` 开启;每条记录自包含(时间戳/会话 id/cwd/模型/工具与输入/action 行/思考级别/完整转录/原始响应/解析裁决/来源/降级标记),按会话落 `<agentDir>/verdicts/<sessionId>.jsonl`(目录权限 `0o700`、文件权限 `0o600`),保留最近 20 个。#62 起审计面扩至 protected-path ask——其用户应答是对 denyPaths 声明质量的反馈;#71 起 enforce 获救的 fail-closed 行顶层 verdict 落生效裁决(source 仍为 fail-closed,原始第一层故障诊断保留在 `firstLayerError`),其余行顶层语义不变——且交互式 ask 记录 ground truth(`userAnswer`/`answeredAt` 于确认应答后落盘,`ts` 仍为裁决时间;确认中途会话中断丢该条,已接受的代价);规则层 allow/deny 仍不入审计。observe-only:append-only、永不回流裁决输入;全保真(受保护路径明文仅存本地,ADR-0002 边界注;凭证明文经**审计脱敏**处置);目录对 agent 读写双拒(记录含不可信原始输出);写失败 fail-soft 不影响裁决。ADR-0009 起 LLM(chat)路径的记录带 `context` 标记(`intents`/`contextFiles`/注入文本 `digest`,回退层在 `fallback.context`)——记录「这次调用被给予了什么」,供**分类器上下文**的有效性分段评估;原生路径与规则、受保护路径记录无此字段。
+灰区裁决的 opt-in JSONL 决策记录(#54)。`pi-verdict.json` 的 `"audit": true` 开启;每条记录自包含(时间戳/会话 id/cwd/模型/工具与输入/action 行/思考级别/完整转录/原始响应/解析裁决/来源/降级标记),按会话落 `<agentDir>/verdicts/<sessionId>.jsonl`(目录权限 `0o700`、文件权限 `0o600`),保留最近 20 个。#62 起审计面扩至 protected-path ask——其用户应答是对 denyPaths 声明质量的反馈;#71 起 enforce 获救的 fail-closed 行顶层 verdict 落生效裁决(source 仍为 fail-closed,原始第一层故障诊断保留在 `firstLayerError`),其余行顶层语义不变——且交互式 ask 记录 ground truth(`userAnswer`/`answeredAt` 于确认应答后落盘,`ts` 仍为裁决时间;ADR-0010 起交互式 ask 超时记为 `userAnswer: "timed-out"` 并附 `timeoutAction: "deny"`,与人工 `allowed`/`declined` 严格区分;确认中途会话中断丢该条,已接受的代价);规则层 allow/deny 仍不入审计。observe-only:append-only、永不回流裁决输入;全保真(受保护路径明文仅存本地,ADR-0002 边界注;凭证明文经**审计脱敏**处置);目录对 agent 读写双拒(记录含不可信原始输出);写失败 fail-soft 不影响裁决。ADR-0009 起 LLM(chat)路径的记录带 `context` 标记(`intents`/`contextFiles`/注入文本 `digest`,回退层在 `fallback.context`)——记录「这次调用被给予了什么」,供**分类器上下文**的有效性分段评估;原生路径与规则、受保护路径记录无此字段。
 
 ### 审计脱敏
 
@@ -115,6 +115,10 @@ ADR-0009。注入 **LLM(chat 路径)**分类器 prompt 的两类附加背景,均
 ### ask 降级
 
 无 UI 可用时(非交互模式:`pi -p` / json,以及未响应 UI 请求的 headless 客户端)ask 的处置:一律按 deny 处理。是 fail-closed 在无人值守场景的推论。注:`pi --mode rpc` 在宿主侧暴露 `hasUI=true`,确认与选择对话框通过 `extension_ui_request` 协议帧发往客户端(带 `blockedKind: "permission"` 元数据)。
+
+### ask 超时策略 (ask timeout policy)
+
+针对有 UI 会话(`hasUI=true`,含无人值守 TUI 与未实现 UI 应答的 RPC 客户端)的 fail-closed 防阻塞机制(ADR-0010)。采用正交双键配置:`askTimeoutSeconds`(默认 `null` = 无限等待,`0` = 跳过对话框立即拦截,`0 < N ≤ 86400` = 等待 N 秒超时后拦截)与 `askTimeoutAction`(当前仅支持 `"deny"`,默认 `"deny"`,非法值告警并收敛回 `"deny"`)。支持单次自动化入口 `--auto-mode-ask-timeout` / `PI_AUTO_MODE_ASK_TIMEOUT` 覆盖(优先级:flag > env > config > `null`,`off`/`null`/`none` 可显式重置为无限等待)。作用于分类器 ask、受保护路径 ask(恪守 ADR-0002 零路径明文泄漏)与 ADR-0001 配置变更检测弹窗(超时自动回滚 + 本会话 fail-closed);审计中独立记为 `userAnswer: "timed-out"` + `timeoutAction: "deny"`,避免污染人工应答 ground truth。
 
 ### fail-closed
 

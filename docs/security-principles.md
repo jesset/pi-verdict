@@ -8,7 +8,7 @@ pi-verdict is a **fail-closed, layered permission gate** for coding agents. It i
 
 ### 1. Fail closed by default
 
-When the system cannot establish that an action is safe, it must not silently allow it. Classifier exceptions, malformed verdicts, timeouts, unavailable models, and non-interactive `ask` verdicts all degrade to `deny` — never to automatic approval.
+When the system cannot establish that an action is safe, it must not silently allow it. Classifier exceptions, malformed verdicts, timeouts, unavailable models, non-interactive `ask` verdicts, and unanswered interactive `ask` timeouts ([ADR-0010](./adr/0010-ask-timeout-policy.md)) all degrade to `deny` — never to automatic approval.
 
 ```text
 uncertainty → friction     (never: uncertainty → permission)

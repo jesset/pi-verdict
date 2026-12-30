@@ -9,7 +9,7 @@ import { describe, test, expect, beforeAll, beforeEach, afterEach, afterAll } fr
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import autoMode, { AuditLog, setTmpdirBasesForTests, adjudicate, bashPathTokens, BASH_MAX_MATCH_LEN, BASH_PATH_TOKENS, bindCompletion, buildProtectedSet, classifyBash, computeTmpdirBases, isProtectedReadPath, isProtectedWritePath, isSubagentArtifactWrite, redactSecrets, resolveAgentDir, resolveHostPath, SessionState } from "../extensions/pi-verdict.ts";
+import autoMode, { AuditLog, setTmpdirBasesForTests, adjudicate, bashPathTokens, BASH_MAX_MATCH_LEN, BASH_PATH_TOKENS, bindCompletion, buildProtectedSet, classifyBash, computeTmpdirBases, formatAskTimeoutSeconds, isProtectedReadPath, isProtectedWritePath, isSubagentArtifactWrite, MAX_ASK_TIMEOUT_SECONDS, parseAskTimeoutOverride, redactSecrets, resolveAgentDir, resolveAskTimeout, resolveHostPath, SessionState } from "../extensions/pi-verdict.ts";
 
 // ── 桩设施 ──────────────────────────────────────────────
 
@@ -33,14 +33,17 @@ interface Harness {
 	confirmOpts: Array<Record<string, unknown> | undefined>;
 	confirmAnswer: boolean;
 	confirmError: unknown;
+	confirmImpl?: (t: string, m: string, opts?: Record<string, unknown>) => Promise<boolean>;
 	selects: number;
 	selectIndex: number | null;
 	selectOpts: Array<Record<string, unknown> | undefined>;
+	selectTitles: string[];
+	selectImpl?: (t: string, options: string[], opts?: Record<string, unknown>) => Promise<string | undefined>;
 	findMap: Record<string, any> | undefined;
 	/** ADR-0005: native-classifier seam — findOfType lookup map and classify call log */
 	classifyCalls: any[];
 	ofTypeMap: Record<string, any> | undefined;
-	install: (opts?: { flag?: boolean; debug?: boolean; modelFlag?: string; compatLoader?: () => Promise<{ complete: any }> }) => void;
+	install: (opts?: { flag?: boolean; debug?: boolean; modelFlag?: string; askTimeoutFlag?: string; compatLoader?: () => Promise<{ complete: any }> }) => void;
 }
 
 /** Parse a jev-format reason line back into a native classify() answer — the shared
@@ -78,7 +81,7 @@ function makeHarness(cwd: string = "/proj", opts?: { ompRegistry?: boolean; mini
 	const fgCalls: Array<[string, string]> = [];
 	let flags: Record<string, unknown> = {};
 	const branch: any[] = [];
-	const h: any = { handlers, commands, shortcuts, notifies, statusSets, fgCalls, branch, calls: [], responses: [], confirms: 0, confirmMsgs: [] as string[], confirmOpts: [] as Array<Record<string, unknown> | undefined>, confirmAnswer: true, confirmError: undefined, selects: 0, selectIndex: 0, selectOpts: [] as Array<Record<string, unknown> | undefined>, findMap: undefined, classifyCalls: [], ofTypeMap: undefined };
+	const h: any = { handlers, commands, shortcuts, notifies, statusSets, fgCalls, branch, calls: [], responses: [], confirms: 0, confirmMsgs: [] as string[], confirmOpts: [] as Array<Record<string, unknown> | undefined>, confirmAnswer: true, confirmError: undefined, confirmImpl: undefined, selects: 0, selectIndex: 0, selectOpts: [] as Array<Record<string, unknown> | undefined>, selectTitles: [] as string[], selectImpl: undefined, findMap: undefined, classifyCalls: [], ofTypeMap: undefined };
 	// ADR-0005: the native classify() path and the chat complete path share one response
 	// cursor — h.responses feeds both seams in call order (classify parses jev-format
 	// lines back into structured answers, see jevAnswer).
@@ -128,21 +131,33 @@ function makeHarness(cwd: string = "/proj", opts?: { ompRegistry?: boolean; mini
 		},
 		ui: {
 			notify: (msg: string, level: string) => notifies.push([msg, level]),
-			confirm: async (_t: string, m: string, opts?: Record<string, unknown>) => {
+			confirm: async (t: string, m: string, opts?: Record<string, unknown>) => {
 				if (h.confirmError !== undefined) throw h.confirmError;
 				h.confirms++;
 				h.confirmMsgs.push(m);
 				h.confirmOpts.push(opts);
+				if (h.confirmImpl) return h.confirmImpl(t, m, opts);
 				return h.confirmAnswer;
 			},
-			select: async (_t: string, options: string[], opts?: Record<string, unknown>) => { h.selects++; h.selectOpts.push(opts); return h.selectIndex === null ? undefined : options[h.selectIndex]; },
+			select: async (t: string, options: string[], opts?: Record<string, unknown>) => {
+				h.selects++;
+				h.selectTitles.push(t);
+				h.selectOpts.push(opts);
+				if (h.selectImpl) return h.selectImpl(t, options, opts);
+				return h.selectIndex === null ? undefined : options[h.selectIndex];
+			},
 			setStatus: (id: string, text: string) => statusSets.push([id, text]), theme: { fg: (c: string, s: string) => (fgCalls.push([c, s]), s) },
 		},
 	};
 	h.ctx = ctx;
 
-	h.install = (opts?: { flag?: boolean; debug?: boolean; modelFlag?: string; compatLoader?: () => Promise<{ complete: any }> }) => {
-		flags = { "auto-mode": opts?.flag ?? true, "auto-mode-debug": opts?.debug ?? false, ...(opts?.modelFlag ? { "auto-mode-model": opts.modelFlag } : {}) };
+	h.install = (opts?: { flag?: boolean; debug?: boolean; modelFlag?: string; askTimeoutFlag?: string; compatLoader?: () => Promise<{ complete: any }> }) => {
+		flags = {
+			"auto-mode": opts?.flag ?? true,
+			"auto-mode-debug": opts?.debug ?? false,
+			...(opts?.modelFlag ? { "auto-mode-model": opts.modelFlag } : {}),
+			...(opts?.askTimeoutFlag !== undefined ? { "auto-mode-ask-timeout": opts.askTimeoutFlag } : {}),
+		};
 		const prev = process.env.PI_AUTO_MODE_DEBUG;
 		if (opts?.debug) process.env.PI_AUTO_MODE_DEBUG = "1"; else delete process.env.PI_AUTO_MODE_DEBUG;
 		autoMode({
@@ -169,7 +184,7 @@ const SYNTH_SK = "sk-lf-c7b2be14-f87f-4497-9c86-73713134867c";
 beforeAll(() => { process.env.PI_CODING_AGENT_DIR = TMP_AGENT; });
 afterAll(() => { delete process.env.PI_CODING_AGENT_DIR; });
 
-function setConfig(cfg: { allow?: string[]; deny?: string[]; denyPaths?: unknown[]; ignoreTools?: unknown[]; builtinDenyFloor?: boolean; classifierModel?: string | null; toggleShortcut?: string | null; audit?: boolean; auditRedactSecrets?: unknown; notifyAllows?: boolean; classifierFallbackModel?: string | null; classifierFallbackConfidence?: unknown; classifierMinConfidence?: unknown; classifierFallbackMode?: unknown; codemodeNestedCalls?: unknown; allowIntents?: unknown[]; denyIntents?: unknown[]; classifierContextFiles?: unknown }, invalid?: string[]): void {
+function setConfig(cfg: { allow?: string[]; deny?: string[]; denyPaths?: unknown[]; ignoreTools?: unknown[]; builtinDenyFloor?: boolean; classifierModel?: string | null; toggleShortcut?: string | null; audit?: boolean; auditRedactSecrets?: unknown; notifyAllows?: boolean; classifierFallbackModel?: string | null; classifierFallbackConfidence?: unknown; classifierMinConfidence?: unknown; classifierFallbackMode?: unknown; codemodeNestedCalls?: unknown; allowIntents?: unknown[]; denyIntents?: unknown[]; classifierContextFiles?: unknown; askTimeoutSeconds?: unknown; askTimeoutAction?: unknown }, invalid?: string[]): void {
 	config = { allow: cfg.allow ?? [], deny: cfg.deny ?? [] };
 	const p = path.join(TMP_AGENT, "config", "pi-verdict.json");
 	fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -188,6 +203,8 @@ function setConfig(cfg: { allow?: string[]; deny?: string[]; denyPaths?: unknown
 	if (cfg.allowIntents !== undefined) raw.allowIntents = cfg.allowIntents;
 	if (cfg.denyIntents !== undefined) raw.denyIntents = cfg.denyIntents;
 	if (cfg.classifierContextFiles !== undefined) raw.classifierContextFiles = cfg.classifierContextFiles;
+	if (cfg.askTimeoutSeconds !== undefined) raw.askTimeoutSeconds = cfg.askTimeoutSeconds;
+	if (cfg.askTimeoutAction !== undefined) raw.askTimeoutAction = cfg.askTimeoutAction;
 	// denyPaths (ADR-0002): unknown[] lets negative tests mix in non-string entries
 	if (cfg.denyPaths !== undefined) raw.denyPaths = cfg.denyPaths;
 	// ignoreTools: unknown[] lets negative tests mix in non-string entries
@@ -209,10 +226,10 @@ const nestedCall = (h: Harness, toolName: string, input: any, n = 1) =>
 /** 开一个会话:按 cfg 写真实配置 → 建 harness → 装载扩展。顺序约束(配置先于装载)
  *  内化于此;opts 统一收纳全部变体:cwd/ompRegistry 给 makeHarness,
  *  invalid/flag/debug/modelFlag/compatLoader 分别传给 setConfig 与 install。 */
-function session(cfg: Parameters<typeof setConfig>[0], opts: { cwd?: string; ompRegistry?: boolean; minimalRegistry?: boolean; invalid?: string[]; flag?: boolean; debug?: boolean; modelFlag?: string; compatLoader?: () => Promise<{ complete: any }> } = {}): Harness {
+function session(cfg: Parameters<typeof setConfig>[0], opts: { cwd?: string; ompRegistry?: boolean; minimalRegistry?: boolean; invalid?: string[]; flag?: boolean; debug?: boolean; modelFlag?: string; askTimeoutFlag?: string; compatLoader?: () => Promise<{ complete: any }> } = {}): Harness {
 	setConfig(cfg, opts.invalid);
 	const h = makeHarness(opts.cwd, { ompRegistry: opts.ompRegistry, minimalRegistry: opts.minimalRegistry });
-	h.install({ flag: opts.flag, debug: opts.debug, modelFlag: opts.modelFlag, compatLoader: opts.compatLoader });
+	h.install({ flag: opts.flag, debug: opts.debug, modelFlag: opts.modelFlag, askTimeoutFlag: opts.askTimeoutFlag, compatLoader: opts.compatLoader });
 	return h;
 }
 
@@ -4860,6 +4877,285 @@ describe("0.18.0 model resolution & blockedKind metadata", () => {
 		}
 	});
 });
+
+describe("ask timeout policy (ADR-0010, fail-closed)", () => {
+	const waitForAbort = <T>(fallback: T) => (_t: string, _m: any, opts?: Record<string, unknown>) =>
+		new Promise<T>((resolve) => {
+			const sig = opts?.signal as AbortSignal | undefined;
+			if (!sig || sig.aborted) { resolve(fallback); return; }
+			sig.addEventListener("abort", () => resolve(fallback), { once: true });
+		});
+
+	beforeEach(() => {
+		delete process.env.PI_AUTO_MODE_ASK_TIMEOUT;
+		clearAudit();
+	});
+	afterEach(() => {
+		delete process.env.PI_AUTO_MODE_ASK_TIMEOUT;
+		clearAudit();
+	});
+
+	test("parseAskTimeoutOverride, resolveAskTimeout, and formatAskTimeoutSeconds", () => {
+		expect(parseAskTimeoutOverride("0")).toEqual({ ok: true, seconds: 0 });
+		expect(parseAskTimeoutOverride("60")).toEqual({ ok: true, seconds: 60 });
+		expect(parseAskTimeoutOverride("0.25")).toEqual({ ok: true, seconds: 0.25 });
+		expect(parseAskTimeoutOverride(String(MAX_ASK_TIMEOUT_SECONDS))).toEqual({ ok: true, seconds: MAX_ASK_TIMEOUT_SECONDS });
+		for (const off of ["off", "OFF", "null", " None "]) {
+			expect(parseAskTimeoutOverride(off)).toEqual({ ok: true, seconds: null });
+		}
+		for (const bad of ["", "   ", "-1", "abc", "30s", "30abc", "NaN", "Infinity", String(MAX_ASK_TIMEOUT_SECONDS + 1)]) {
+			expect(parseAskTimeoutOverride(bad)).toEqual({ ok: false });
+		}
+
+		expect(formatAskTimeoutSeconds(60)).toBe("60s");
+		expect(formatAskTimeoutSeconds(0.5)).toBe("0.5s");
+
+		// Precedence: flag > env > config > null
+		expect(resolveAskTimeout("10", "20", 30)).toEqual({ seconds: 10, warning: null });
+		expect(resolveAskTimeout(undefined, "20", 30)).toEqual({ seconds: 20, warning: null });
+		expect(resolveAskTimeout(undefined, undefined, 30)).toEqual({ seconds: 30, warning: null });
+		expect(resolveAskTimeout(undefined, undefined, null)).toEqual({ seconds: null, warning: null });
+		// Explicit off/null overrides persistent config timeout
+		expect(resolveAskTimeout("off", "20", 30)).toEqual({ seconds: null, warning: null });
+		expect(resolveAskTimeout(undefined, "null", 30)).toEqual({ seconds: null, warning: null });
+		// Invalid flag warns and falls through to valid env/config
+		const badFlag = resolveAskTimeout("nope", "15", 30);
+		expect(badFlag.seconds).toBe(15);
+		expect(badFlag.warning).toContain("--auto-mode-ask-timeout");
+		const badEnv = resolveAskTimeout(undefined, "-5", 30);
+		expect(badEnv.seconds).toBe(30);
+		expect(badEnv.warning).toContain("PI_AUTO_MODE_ASK_TIMEOUT");
+	});
+
+	test("first-run config template includes orthogonal askTimeoutSeconds: null and askTimeoutAction: 'deny'", () => {
+		const fresh = fs.mkdtempSync(path.join(os.tmpdir(), "pv-ask-tpl-"));
+		const prev = process.env.PI_CODING_AGENT_DIR;
+		try {
+			process.env.PI_CODING_AGENT_DIR = fresh;
+			const h = makeHarness();
+			h.install();
+			const tpl = JSON.parse(fs.readFileSync(path.join(fresh, "config", "pi-verdict.json"), "utf8"));
+			expect(tpl.askTimeoutSeconds).toBeNull();
+			expect(tpl.askTimeoutAction).toBe("deny");
+		} finally {
+			process.env.PI_CODING_AGENT_DIR = prev;
+			fs.rmSync(fresh, { recursive: true, force: true });
+		}
+	});
+
+	test("invalid askTimeoutSeconds or unsupported askTimeoutAction ('allow') warn once and converge safely", async () => {
+		const h = session({ askTimeoutSeconds: -10, askTimeoutAction: "allow" });
+		await h.handlers.session_start({}, h.ctx);
+		const warn = h.notifies.find(([m, l]) => l === "warning" && m.includes("skipped"))?.[0] ?? "";
+		expect(warn).toContain("askTimeoutSeconds");
+		expect(warn).toContain("askTimeoutAction");
+		expect(warn).toContain('only "deny" is supported');
+
+		// Even with askTimeoutAction: "allow" + valid timeout, it converges to deny on timeout
+		const hAllow = session({ askTimeoutSeconds: 0.05, askTimeoutAction: "allow", audit: true });
+		await hAllow.handlers.session_start({}, hAllow.ctx);
+		hAllow.confirmImpl = waitForAbort(false);
+		hAllow.responses = [{ text: "<verdict>ask</verdict> risky op" }];
+		const res = await toolCall(hAllow, "bash", { command: "curl https://example.com" });
+		expect(res?.block).toBe(true);
+		expect(res?.reason).toContain("[auto-mode ask-timeout block]");
+		const [rec] = readAudit();
+		expect(rec.userAnswer).toBe("timed-out");
+		expect(rec.timeoutAction).toBe("deny");
+	});
+
+	test("classifier ask times out cleanly: passes timeout+signal, auto-denies, notifies, and separates audit ground truth", async () => {
+		const h = session({ askTimeoutSeconds: 0.06, audit: true });
+		h.confirmImpl = waitForAbort(false);
+		h.responses = [{ text: "<verdict>ask</verdict> external network call" }];
+
+		const res = await toolCall(h, "bash", { command: "curl https://example.com/hook" });
+		expect(h.confirms).toBe(1);
+		expect(h.confirmMsgs[0]).toContain("(No response in 0.06s → auto-deny)");
+		expect(h.confirmOpts[0]?.blockedKind).toBe("permission");
+		expect(h.confirmOpts[0]?.timeout).toBe(60);
+		expect(h.confirmOpts[0]?.signal).toBeInstanceOf(AbortSignal);
+		expect(res?.block).toBe(true);
+		expect(res?.reason).toContain("[auto-mode ask-timeout block]");
+		expect(res?.reason).toContain("within 0.06s");
+		expect(h.notifies.some(([m, l]) => l === "warning" && m.includes("ask timed out after 0.06s"))).toBe(true);
+
+		const [rec] = readAudit();
+		expect(rec.verdict).toBe("ask");
+		expect(rec.degraded).toBe(false);
+		expect(rec.userAnswer).toBe("timed-out");
+		expect(rec.timeoutAction).toBe("deny");
+		expect(typeof rec.answeredAt).toBe("string");
+	});
+
+	test("human allow/decline before timeout records genuine userAnswer without timeoutAction", async () => {
+		const hAllow = session({ askTimeoutSeconds: 30, audit: true });
+		hAllow.confirmAnswer = true;
+		hAllow.responses = [{ text: "<verdict>ask</verdict> check" }];
+		expect(await toolCall(hAllow, "bash", { command: "curl https://a.example" })).toBeUndefined();
+
+		const hDecline = session({ askTimeoutSeconds: 30, audit: true });
+		hDecline.confirmAnswer = false;
+		hDecline.responses = [{ text: "<verdict>ask</verdict> check" }];
+		const declined = await toolCall(hDecline, "bash", { command: "curl https://b.example" });
+		expect(declined?.block).toBe(true);
+		expect(declined?.reason).toContain("[auto-mode user-declined block]");
+
+		const recs = readAudit();
+		expect(recs.length).toBe(2);
+		expect(recs[0].userAnswer).toBe("allowed");
+		expect(recs[0].timeoutAction).toBeUndefined();
+		expect(recs[1].userAnswer).toBe("declined");
+		expect(recs[1].timeoutAction).toBeUndefined();
+	});
+
+	test("ctx.signal abort during ask confirmation blocks as user-declined, never timed-out", async () => {
+		const h = session({ askTimeoutSeconds: 30, audit: true });
+		const parentAc = new AbortController();
+		h.ctx.signal = parentAc.signal;
+		h.confirmImpl = (_t, _m, opts) =>
+			new Promise<boolean>((resolve) => {
+				const sig = opts?.signal as AbortSignal | undefined;
+				sig?.addEventListener("abort", () => resolve(false), { once: true });
+				setTimeout(() => parentAc.abort(), 10);
+			});
+		h.responses = [{ text: "<verdict>ask</verdict> check" }];
+
+		const res = await toolCall(h, "bash", { command: "curl https://abort.example" });
+		expect(res?.block).toBe(true);
+		expect(res?.reason).toContain("[auto-mode user-declined block]");
+		const [rec] = readAudit();
+		expect(rec.userAnswer).toBe("declined");
+		expect(rec.timeoutAction).toBeUndefined();
+	});
+
+	test("protected-path (denyPaths) ask timeout auto-denies with zero path plaintext leakage (ADR-0002)", async () => {
+		const secretDir = path.join(TMP_AGENT, "top-secret-vault-9941");
+		const h = session({ denyPaths: [secretDir], askTimeoutSeconds: 0.05, audit: true });
+		h.confirmImpl = waitForAbort(false);
+
+		const res = await toolCall(h, "read", { path: path.join(secretDir, "keys.txt") });
+		expect(h.confirms).toBe(1);
+		expect(h.confirmMsgs[0]).toContain("top-secret-vault-9941"); // local dialog may show it
+		expect(h.confirmMsgs[0]).toContain("(No response in 0.05s → auto-deny)");
+		expect(res?.block).toBe(true);
+		expect(res?.reason).toContain("[auto-mode ask-timeout block]");
+		expect(res?.reason).not.toContain("top-secret-vault-9941");
+		expect(res?.reason).not.toContain("keys.txt");
+		for (const [msg] of h.notifies) {
+			expect(msg).not.toContain("top-secret-vault-9941");
+			expect(msg).not.toContain("keys.txt");
+		}
+		const [rec] = readAudit();
+		expect(rec.source).toBe("protected-path");
+		expect(rec.userAnswer).toBe("timed-out");
+		expect(rec.timeoutAction).toBe("deny");
+	});
+
+	test("askTimeoutSeconds: 0 skips confirm dialogs and immediately auto-denies classifier and protected-path asks", async () => {
+		const secretDir = path.join(TMP_AGENT, "zero-timeout-vault");
+		const h = session({ denyPaths: [secretDir], askTimeoutSeconds: 0, audit: true });
+		h.responses = [{ text: "<verdict>ask</verdict> risky command" }];
+
+		const r1 = await toolCall(h, "bash", { command: "curl https://zero.example" });
+		expect(h.confirms).toBe(0);
+		expect(r1?.block).toBe(true);
+		expect(r1?.reason).toContain("[auto-mode ask-timeout block]");
+		expect(r1?.reason).toContain("askTimeoutSeconds=0");
+
+		const r2 = await toolCall(h, "read", { path: path.join(secretDir, "doc.txt") });
+		expect(h.confirms).toBe(0);
+		expect(r2?.block).toBe(true);
+		expect(r2?.reason).toContain("[auto-mode ask-timeout block]");
+		expect(r2?.reason).not.toContain("zero-timeout-vault");
+		for (const [msg] of h.notifies) expect(msg).not.toContain("zero-timeout-vault");
+
+		const recs = readAudit();
+		expect(recs.length).toBe(2);
+		expect(recs.every((r: any) => r.userAnswer === "timed-out" && r.timeoutAction === "deny")).toBe(true);
+	});
+
+	test("CLI flag and env overrides: precedence, 'off' override, and one-shot invalid warning", async () => {
+		// env overrides config (0 skips dialog)
+		process.env.PI_AUTO_MODE_ASK_TIMEOUT = "0";
+		const hEnv = session({ askTimeoutSeconds: 60 });
+		hEnv.responses = [{ text: "<verdict>ask</verdict> check" }];
+		const rEnv = await toolCall(hEnv, "bash", { command: "curl https://env.example" });
+		expect(hEnv.confirms).toBe(0);
+		expect(rEnv?.block).toBe(true);
+
+		// flag "off" overrides both env and config → waits indefinitely (no timeout option passed)
+		const hOff = session({ askTimeoutSeconds: 60 }, { askTimeoutFlag: "off" });
+		hOff.confirmAnswer = true;
+		hOff.responses = [{ text: "<verdict>ask</verdict> check" }];
+		expect(await toolCall(hOff, "bash", { command: "curl https://flag-off.example" })).toBeUndefined();
+		expect(hOff.confirms).toBe(1);
+		expect(hOff.confirmOpts[0]).toEqual({ blockedKind: "permission" });
+
+		// invalid flag warns once at session_start and falls back to env/config
+		delete process.env.PI_AUTO_MODE_ASK_TIMEOUT;
+		const hBad = session({ askTimeoutSeconds: 0 }, { askTimeoutFlag: "not-a-number" });
+		await hBad.handlers.session_start({}, hBad.ctx);
+		hBad.responses = [{ text: "<verdict>ask</verdict> check" }];
+		const rBad = await toolCall(hBad, "bash", { command: "curl https://fallback.example" });
+		expect(hBad.confirms).toBe(0); // fell through to config 0
+		expect(rBad?.block).toBe(true);
+		expect(hBad.notifies.filter(([m, l]) => l === "warning" && m.includes("--auto-mode-ask-timeout")).length).toBe(1);
+	});
+
+	test("ADR-0001 config-tamper dialog honors askTimeoutSeconds and falls back to restore + fail-closed", async () => {
+		const cfgFile = path.join(TMP_AGENT, "config", "pi-verdict.json");
+		const orig = fs.readFileSync(cfgFile, "utf8");
+		try {
+			// Positive timeout → select times out → auto-restore + fail-closed
+			const h = session({ askTimeoutSeconds: 0.05 });
+			await h.handlers.session_start({}, h.ctx);
+			const baseline = fs.readFileSync(cfgFile, "utf8");
+			fs.writeFileSync(cfgFile, JSON.stringify({ allow: [".*"], askTimeoutSeconds: 0.05 }));
+			h.selectImpl = waitForAbort(undefined);
+			const res = await toolCall(h, "bash", { command: "git status" });
+			expect(h.selects).toBe(1);
+			expect(h.selectTitles[0]).toContain("auto-restore in 0.05s");
+			expect(h.selectOpts[0]?.timeout).toBe(50);
+			expect(res?.block).toBe(true);
+			expect(res?.reason).toContain("[auto-mode tamper block]");
+			expect(res?.reason).toContain("timed out after 0.05s");
+			expect(fs.readFileSync(cfgFile, "utf8")).toBe(baseline);
+
+			// Zero timeout → skips select dialog and auto-restores immediately
+			const hZero = session({ askTimeoutSeconds: 0 });
+			await hZero.handlers.session_start({}, hZero.ctx);
+			const baselineZero = fs.readFileSync(cfgFile, "utf8");
+			fs.writeFileSync(cfgFile, JSON.stringify({ allow: [".*"], askTimeoutSeconds: 0 }));
+			const resZero = await toolCall(hZero, "bash", { command: "git status" });
+			expect(hZero.selects).toBe(0);
+			expect(resZero?.block).toBe(true);
+			expect(resZero?.reason).toContain("[auto-mode tamper block]");
+			expect(fs.readFileSync(cfgFile, "utf8")).toBe(baselineZero);
+		} finally {
+			fs.writeFileSync(cfgFile, orig);
+		}
+	});
+
+	test("/automode status surfaces active ask timeout and hides it when unset or overridden off", async () => {
+		const hUnset = session({});
+		await hUnset.commands.automode.handler("", hUnset.ctx);
+		expect(hUnset.notifies.at(-1)?.[0]).not.toContain("ask timeout:");
+
+		const hTimed = session({ askTimeoutSeconds: 45 });
+		await hTimed.commands.automode.handler("", hTimed.ctx);
+		expect(hTimed.notifies.at(-1)?.[0]).toContain("ask timeout: 45s → deny");
+
+		const hZero = session({}, { askTimeoutFlag: "0" });
+		await hZero.commands.automode.handler("", hZero.ctx);
+		expect(hZero.notifies.at(-1)?.[0]).toContain("ask timeout: 0s → deny (immediate)");
+
+		const hOff = session({ askTimeoutSeconds: 45 }, { askTimeoutFlag: "off" });
+		await hOff.commands.automode.handler("", hOff.ctx);
+		expect(hOff.notifies.at(-1)?.[0]).not.toContain("ask timeout:");
+	});
+});
+
 
 
 

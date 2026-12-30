@@ -82,8 +82,10 @@ pi-verdict 0.18+ requires **pi ≥ 1.11.0** and runs on pi only (literal-first `
 |---|---|---|
 | `--auto-mode` / `--no-auto-mode` | on | master switch |
 | `--auto-mode-model provider/id` | session model | classifier model ("self-reflection" by default) |
+| `--auto-mode-ask-timeout <s\|off>` | unset (wait) | seconds before unanswered interactive `ask` auto-denies (`0` = immediate deny; `off`/`null` = wait indefinitely) |
 | `--auto-mode-debug` | off | full verdict notifications |
 | `PI_AUTO_MODE_MODEL` | — | env form of the model flag |
+| `PI_AUTO_MODE_ASK_TIMEOUT` | — | env form of the ask-timeout flag (flag wins) |
 | `PI_AUTO_MODE_DEBUG=1` | off | env form of debug (flag wins) |
 
 ### User rules (`~/.pi/agent/config/pi-verdict.json`)
@@ -118,7 +120,9 @@ pi-verdict 0.18+ requires **pi ≥ 1.11.0** and runs on pi only (literal-first `
   "classifierFallbackMode": "enforce",
   "allowIntents": [],
   "denyIntents": [],
-  "classifierContextFiles": false
+  "classifierContextFiles": false,
+  "askTimeoutSeconds": null,
+  "askTimeoutAction": "deny"
 }
 ```
 
@@ -133,6 +137,7 @@ pi-verdict 0.18+ requires **pi ≥ 1.11.0** and runs on pi only (literal-first `
 - `classifierMinConfidence` (optional, [ADR-0004](docs/adr/0004-classifier-fallback-cascade.md)) sets the **confidence floor**: a native-classifier verdict below it is demoted — cascaded to `classifierFallbackModel` if set (`enforce`, the default = the second layer adjudicates; a demoted **deny or ask** can never be auto-relaxed to an allow; a fail-closed layer emitted no verdict, so its rescue stands; `shadow` = records its opinion only and you are asked — `/automode` hints the activation switch), otherwise asked of you directly. At/above the floor the first layer is autonomous. The floor applies to native classifier models only (protocol-native confidence) — with a chat/LLM classifier it is inert, and a one-time warning says so. A natural pairing: jev first + a haiku/flash-class fallback
 - `allowIntents` / `denyIntents` describe your workflow in plain words for the **LLM classifier** — what normally belongs in your work, what you want restricted. They are evidence of intent, never rules: the verdict definitions stay authoritative, no deterministic layer reads them, and they reach chat-model calls only (the LLM fallback under a jev first layer; never a native `classify()` model). The regex-alternative for shapes an `allow` regex cannot spell — a model-written `git commit -m "$(cat <<'EOF' …)"` chain; see the [recipes](docs/configuration.md#the-semantic-alternative-allowintents)
 - `classifierContextFiles: true` (opt-in) adds the context files pi loaded for the agent (`AGENTS.md` and the like) to LLM classifier prompts as project background — framed as data, not instructions, line-escaped, size-capped; the text goes to your classifier provider, hence opt-in. Both keys: [ADR-0009](docs/adr/0009-classifier-context.md)
+- `askTimeoutSeconds` (default `null`) and `askTimeoutAction` (default `"deny"`, [ADR-0010](docs/adr/0010-ask-timeout-policy.md)) add a fail-closed timeout for unattended UI/RPC sessions: `null` waits indefinitely (default), `0` skips interactive confirm dialogs and auto-denies immediately (handy for RPC orchestrators without UI handlers), and positive values (`0 < N ≤ 86400`) auto-deny after `N` seconds with live countdown / RPC `timeout` metadata. `"deny"` is the sole supported timeout action (unsupported values such as `"allow"` warn once and converge to `"deny"`). Override per run without editing the self-protected config via `--auto-mode-ask-timeout` or `PI_AUTO_MODE_ASK_TIMEOUT` (`off`/`null` restores indefinite waiting). Timed-out asks record `userAnswer: "timed-out"` (`timeoutAction: "deny"`) separately from explicit human answers, and the ADR-0001 config-tamper dialog also auto-restores on timeout
 
 Filled in, the three keys look like this — one line per intent, at most 400 characters each and 4000 across both lists; invalid or over-long entries are skipped with a one-time warning at session start:
 
@@ -242,7 +247,7 @@ tool_call
   └─ 3. Three-state adjudication
         ├─ allow → pass
         ├─ deny  → block, reason returned to the agent
-        └─ ask   → human confirm (blockedKind: "permission"); headless modes degrade to deny
+        └─ ask   → human confirm (blockedKind: "permission"; optional askTimeoutSeconds → deny, ADR-0010); headless modes degrade to deny
 
 ```
 
