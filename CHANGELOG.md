@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [Unreleased]
+
+### Added
+
+- **Layered self-protection and opt-in `siblingExtensionsPolicy` ([ADR-0001](docs/adr/0001-self-protection-layer.md) amendment, #108):**
+  - Added `siblingExtensionsPolicy` to `pi-verdict.json` and the first-run config template with values `"deny"` (default) and `"ask"`. Unsupported values (such as `"allow"`, booleans, or `null`) warn once at `session_start` and converge to `"deny"`.
+  - Separated non-gate sibling paths under `<agentDir>/extensions/` from gate-own files. Under `"siblingExtensionsPolicy": "ask"`, structured `write` and `edit` calls on sibling files establish an unavoidable confirmation floor after the built-in deny floor, user `deny`, and `denyPaths` (so ADR-0002 zero path plaintext leakage still holds) and before user `allow`, `ignoreTools`, in-cwd write allowance, and classifiers, while non-read-only `bash`, `powershell`, and MCP or custom tool accesses to `<agentDir>/extensions/` stay hard-denied under both `"deny"` and `"ask"`.
+  - Added a high-risk interactive confirmation dialog (`🛡️ Auto Mode: sibling extension write (in-process code)`) that warns users code in this directory runs in-process on next startup or `/reload`. The dialog appends an explicit truncation warning when the action payload exceeds `MAX_ACTION_CHARS` (16,384 characters) and provides no per-session remember option. Headless sessions (`hasUI=false`) degrade to `deny`. Interactive sessions follow ADR-0010 `askTimeoutSeconds` (including `0` immediate auto-deny).
+  - Extended `AuditRecord` and `VerdictSource` with `"sibling-extension"` so `audit: true` records sibling-extension asks with `userAnswer` (`allowed`, `declined`, or `timed-out` plus `timeoutAction: "deny"`), and surfaced `sibling extensions: ask (opt-in)` in `/automode` while active.
+  - Added real-host `pi 1.11.0` RPC compatibility checks in `scripts/compat-smoke.mjs` to verify installed-layout sibling default deny, opt-in RPC approve and decline, and unconditional gate-own and root-hijack hard denies (10/10 checks).
+
+### Fixed
+
+- **Differential `IntegrityWatch` handling for sibling extensions.** Split `WatchKind` into `"config"`, `"gate-extension"`, and `"sibling-extension"`. In interactive sessions (`hasUI=true`), external edits to existing sibling extensions open a timed `ctx.ui.select` confirmation dialog (`🛡️ pi-verdict: SIBLING EXTENSION CHANGED (<filenames>)`, or combined when edited alongside `pi-verdict.json`) instead of silently overwriting manual user edits. Choosing Accept calls `rebaselineChanged` to update only the accepted changed subset without touching `"gate-extension"` baselines. Choosing Decline, dismissing the dialog, aborting, or timing out restores from snapshot and fail-closes the session. Approved sibling `write` and `edit` calls under `"siblingExtensionsPolicy": "ask"` rebaseline that file on a successful `tool_result` (`!event.isError`) so later calls do not trigger redundant tamper dialogs.
+- **Clearer default sibling-extension block messages.** Default sibling denials now explain that the target sits inside Pi's auto-loaded extensions directory (in-process code that can bypass or modify `pi-verdict`) rather than claiming it is part of `pi-verdict` itself. The message recommends developing in a separate project with `pi -e`, editing outside pi, or opting into `"siblingExtensionsPolicy": "ask"`.
+- **Read-only bash listing of `<agentDir>/extensions/`.** Strictly validated single read-only bash inspection commands (`ls`, `stat`, `cat`, `head`, `tail`, or `wc`, optionally piped `|` to stdin-only `head`, `tail`, or `wc`, allowing standalone `2>&1` / `2>/dev/null` stderr redirections with no chaining, globs, `..`, or symlink-dereferencing/recursive flags such as `-L`/`-H`/`-R`/`-f`/`--files0-from`, and with every unquoted env-expanded operand re-checked against `bashPatterns`, `isProtectedReadPath`, and `classifyProtectedWritePath`) now pass Layer 0 write protection into normal rule and classifier adjudication, matching built-in `ls` and `read` tools instead of hard-blocking `ls -la ~/.pi/agent/extensions/ 2>&1`. Non-read-only shell and MCP accesses touching `<agentDir>/extensions/` always stay hard-denied at Layer 0.
+
+### Security
+
+- **Gate-own invariants, shell/MCP hard-deny boundary, and root entrypoint hijack guards (#108).** Hardened layered self-protection so gate-own targets and all non-read-only shell or MCP accesses to `<agentDir>/extensions/` remain unconditionally hard-denied even when `"siblingExtensionsPolicy": "ask"` is active. Protected gate-own targets are `<agentDir>/config/pi-verdict.json`, `pi-verdict`'s installed file or package directory, `<agentDir>/verdicts/` (read and write), the `<agentDir>/extensions` root directory itself, symlinks resolving to gate-own targets (via two-pass canonical form classification), and (whenever `pi-verdict` is installed under `<agentDir>/extensions/`) root entrypoint hijack files `<agentDir>/extensions/{index.ts,index.js,package.json}` (which short-circuit Pi's `collectAutoExtensionEntries` and silently unload `pi-verdict`). Newly planted root hijack files detected by `IntegrityWatch` are unlinked on a best-effort basis and fail-close the session.
+
 ## [0.19.0] - 2026-12-30
 
 ### Added
