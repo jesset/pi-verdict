@@ -14,7 +14,7 @@ Auto Mode 门禁的启用状态:会话内存态,默认开启。有三个操作�
 
 ### 判定管线 (adjudication pipeline)
 
-从 tool_call 到三态裁决的完整判定流程,按序:自保护层(门禁自身文件与默认兄弟扩展硬 deny)→ 内置 floor → 用户 deny → denyPaths ask → 兄弟扩展 ask 地板(仅 `siblingExtensionsPolicy: "ask"` 启用时生效)→ 用户 allow → 灰区交分类器(未覆盖工具的 ignoreTools 命中先于灰区直接放行,但不可绕过自保护层与兄弟扩展 ask 地板);ask 降级(无 UI → deny)与 fail-closed 内建于管线语义。实现形态:`adjudicate(session, call, env) → Verdict` 纯函数——零 UI 依赖的 deep module,表现(notify/confirm/select)由扩展 handler 承担。变更检测(门禁完整性)是管线前置的独立关注点,不属于判定管线。_Avoid_: 裁决管线(全仓统一用「判定管线」)。
+从 tool_call 到三态裁决的完整判定流程,按序:自保护层(门禁自身文件与默认兄弟扩展硬 deny)→ 内置 floor → 用户 deny → denyPaths ask → 兄弟扩展 ask 地板(仅 `siblingExtensionsPolicy: "ask"` 启用且为结构化 `write`/`edit` 时生效;非只读 shell 与 MCP 访问仍硬 deny)→ 用户 allow → 灰区交分类器(未覆盖工具的 ignoreTools 命中先于灰区直接放行,但不可绕过自保护层与兄弟扩展 ask 地板);ask 降级(无 UI → deny)与 fail-closed 内建于管线语义。实现形态:`adjudicate(session, call, env) → Verdict` 纯函数——零 UI 依赖的 deep module,表现(notify/confirm/select)由扩展 handler 承担。变更检测(门禁完整性)是管线前置的独立关注点,不属于判定管线。_Avoid_: 裁决管线(全仓统一用「判定管线」)。
 
 ### 裁决 (verdict)
 
@@ -70,7 +70,7 @@ ADR-0009。注入 **LLM(chat 路径)**分类器 prompt 的两类附加背景,均
 
 ### 自保护层 (self-protection layer)
 
-判定管线中**不可经任何配置豁免**的门禁完整性保护层(ADR-0001;#108 起分层隔离门禁自身目标与兄弟扩展)。**门禁自身目标**(用户规则配置文件 `pi-verdict.json`、扩展安装副本或包目录、`verdicts/` 读写双拒、`<agentDir>/extensions` 根目录本身、解析到门禁自身的符号链接、含任一门禁目标的混合 MCP 输入,以及 `pi-verdict` 安装于 `<agentDir>/extensions/` 时的根入口劫持文件 `index.ts`/`index.js`/`package.json` 与整目录/通配符/混淆 shell 引用;0.12 及以前另含已退役的 jev 适配器副本)恒硬 deny,连 `builtinDenyFloor: false`、用户 `allow` 或 `ignoreTools` 也不能关闭或绕过。**非门禁兄弟扩展**(`<agentDir>/extensions/` 下的其它扩展路径)由 `siblingExtensionsPolicy` 控制:默认 `"deny"`,显式 opt-in `"ask"` 时形成不可绕过的人工确认地板(高风险弹窗提示进程内代码权限与 `16384` 字符截断警告、无会话记忆选项、无 UI 降级 deny、遵循 ADR-0010 超时;更严的内置 floor、用户 `deny` 与 `denyPaths` 仍优先;非法值警告一次并收敛为 `"deny"`)。用户在门禁之外(编辑器等)的修改不受影响。_Avoid_: 黑名单(该词保留给用户规则的 deny 正则)。
+判定管线中**不可经任何配置豁免**的门禁完整性保护层(ADR-0001;#108 起分层隔离门禁自身目标与兄弟扩展)。**门禁自身目标**(用户规则配置文件 `pi-verdict.json`、扩展安装副本或包目录、`verdicts/` 读写双拒、`<agentDir>/extensions` 根目录本身、解析到门禁自身的符号链接、`pi-verdict` 安装于 `<agentDir>/extensions/` 时的根入口劫持文件 `index.ts`/`index.js`/`package.json`,以及任意非只读 `bash`/`powershell`/MCP/自定义工具对 `<agentDir>/extensions/` 的访问;0.12 及以前另含已退役的 jev 适配器副本)恒硬 deny,连 `builtinDenyFloor: false`、用户 `allow`、`ignoreTools` 或 `siblingExtensionsPolicy` 也不能关闭或绕过;仅严格校验的单一只读 bash 检查命令(`ls`/`stat`/`cat`/`head`/`tail`/`wc` 及可选纯 stdin `head`/`tail`/`wc` 管道,禁止链式连接、通配符、`..` 与 `-L`/`-H`/`-R`/`-f`/`--files0-from` 选项,并对去引号/展开后的操作数复核门禁与 `verdicts/` 路径)可穿过第 0 层进入正常裁决。**非门禁兄弟扩展**(`<agentDir>/extensions/` 下的其它扩展路径)由 `siblingExtensionsPolicy` 控制:默认 `"deny"`,显式 opt-in `"ask"` 时仅对结构化 `write`/`edit` 工具形成不可绕过的人工确认地板(高风险弹窗提示进程内代码权限与 `16384` 字符截断警告、无会话记忆选项、无 UI 降级 deny、遵循 ADR-0010 超时;更严的内置 floor、用户 `deny` 与 `denyPaths` 仍优先;非法值警告一次并收敛为 `"deny"`)。用户在门禁之外(编辑器等)的修改不受影响。_Avoid_: 黑名单(该词保留给用户规则的 deny 正则)。
 
 ### 变更检测 (tamper detection)
 

@@ -142,7 +142,7 @@ const BASH_DANGER_RULES: Array<{ id: string; pattern: RegExp; reason: string }> 
 type RuleResult =
 	| { verdict: "allow" | "deny" | "gray"; reason?: string }
 	| { verdict: "ask"; askSource: "protected-path"; reason: string; uiOnlyProtectedPath: string }
-	| { verdict: "ask"; askSource: "sibling-extension"; reason: string; targetPath?: string };
+	| { verdict: "ask"; askSource: "sibling-extension"; reason: string; targetPath: string };
 
 /** Adversarial-length scale for the floor's ReDoS guard tests (#25, audit run-1):
  *  matching itself is full-length — the historical hard cap truncated the floor
@@ -1831,6 +1831,14 @@ function classifyProtectedString(v: string, cwd: string, prot: ProtectedSet): Se
 		hit = mergeTargetKind(hit, classifyProtectedWritePath(m[0], cwd, prot));
 		if (hit === "gate") return "gate";
 	}
+	for (const m of expanded.matchAll(QUOTED_SHELL_STR_RE)) {
+		const inner = m[1] ?? m[2];
+		if (inner && (inner.includes("/") || inner.includes("\\") || inner.startsWith("~"))) {
+			if (isProtectedReadPath(inner, cwd, prot, false)) return "gate";
+			hit = mergeTargetKind(hit, classifyProtectedWritePath(inner, cwd, prot));
+			if (hit === "gate") return "gate";
+		}
+	}
 	for (const tok of bashPathTokens(expanded)) {
 		if (isProtectedReadPath(tok, cwd, prot, false)) return "gate";
 		hit = mergeTargetKind(hit, classifyProtectedWritePath(tok, cwd, prot));
@@ -1855,21 +1863,16 @@ export function isSubagentArtifactWrite(rawPath: string, cwd: string, prot: Prot
 	return forms.every((f) => inTree(f) && SUBAGENT_ARTIFACTS_SEG.test(f));
 }
 
-const STRICT_READONLY_META_COMMANDS = new Set(["ls", "stat", "du"]);
-const STRICT_READONLY_INSPECT_COMMANDS = new Set([
-	...STRICT_READONLY_META_COMMANDS,
-	"realpath", "readlink", "cat", "head", "tail", "wc",
-	"grep", "egrep", "fgrep", "echo", "printf", "cut", "tr",
-	"true", "false", "pwd",
-]);
+const STRICT_READONLY_DIR_COMMANDS = new Set(["ls", "stat"]);
+const STRICT_READONLY_FILE_COMMANDS = new Set(["cat", "head", "tail", "wc"]);
+const STRICT_READONLY_PIPE_FILTERS = new Set(["head", "tail", "wc"]);
 const ALLOWED_INSPECT_ENV_VARS_RE = /\$(?:HOME|PI_CODING_AGENT_DIR)\b|\$\{(?:HOME|PI_CODING_AGENT_DIR)\}/g;
 const AGENT_DIR_ENV_VAR_RE = /\$PI_CODING_AGENT_DIR\b|\$\{PI_CODING_AGENT_DIR\}/g;
 const HOME_ENV_VAR_RE = /\$HOME\b|\$\{HOME\}/g;
 const QUOTED_SHELL_STR_RE = /"([^"\n]+)"|'([^'\n]+)'/g;
-const SAFE_STDERR_REDIR_RE = /(?:^|(?<=[\s|&;]))2>(?:&1|\/dev\/null)(?=$|[\s|&;])/g;
-const FORBIDDEN_INSPECT_SHELL_RE = /[><`()\\{}\r$]/;
-const LONE_AMPERSAND_RE = /(?:^|[^&])&(?:[^&]|$)/;
-const GLOB_CHAR_RE = /[*?[\]]/;
+const SAFE_STDERR_REDIR_RE = /(?:^|(?<=[\s|]))2>(?:&1|\/dev\/null)(?=$|[\s|])/g;
+const FORBIDDEN_INSPECT_SHELL_RE = /[><`()\\{}\r\n$&;*?[\]]/;
+const PURE_INT_ARG_RE = /^[+-]?\d+$/;
 
 function expandSelfProtectEnvVars(text: string, prot: ProtectedSet): string {
 	if (!text.includes("$")) return text;
@@ -1877,13 +1880,52 @@ function expandSelfProtectEnvVars(text: string, prot: ProtectedSet): string {
 	return withAgent.replace(HOME_ENV_VAR_RE, () => os.homedir());
 }
 
-function isStrictReadOnlyInspectBash(cmd: string): boolean {
+function isExtRootSelf(rawPath: string, cwd: string, prot: ProtectedSet): boolean {
+	if (!rawPath || prot.siblingPrefixes.length === 0) return false;
+	const resolved = resolveHostPath(rawPath, cwd, { includeReadVariants: true });
+	if (!resolved.ok) return false;
+	const forms = resolvePathForms(resolved, "rebuilt");
+	return forms.every(
+		(c) =>
+			prot.siblingPrefixes.some((p) => pathEquals(c, p)) &&
+			!prot.exact.some((e) => pathEquals(c, e)) &&
+			!prot.prefixes.some((p) => pathEquals(c, p) || pathStartsWith(c, p)),
+	);
+}
+
+function isSafeInspectOption(head: string, tok: string): boolean {
+	if (tok.startsWith("--")) {
+		const lower = tok.toLowerCase();
+		if (
+			lower.includes("dereference") ||
+			lower.includes("recursive") ||
+			lower.includes("follow") ||
+			lower.includes("files0-from")
+		) {
+			return false;
+		}
+		const eqIdx = tok.indexOf("=");
+		if (eqIdx !== -1) {
+			const val = tok.slice(eqIdx + 1);
+			if (val.includes("/") || val.includes("\\") || val.includes("~") || val.includes("$") || val.includes("..")) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (/[^a-zA-Z0-9-]/.test(tok)) return false;
+	if (head === "ls" && /[LHR]/.test(tok)) return false;
+	if (head === "stat" && /L/.test(tok)) return false;
+	if ((head === "head" || head === "tail") && /[fF]/.test(tok)) return false;
+	return true;
+}
+
+function parseStrictReadOnlyInspectBash(cmd: string): { head: string; operands: string[] } | null {
 	const trimmed = cmd.trim();
-	if (!trimmed) return false;
+	if (!trimmed) return null;
 	const withoutSafeRedir = trimmed.replace(SAFE_STDERR_REDIR_RE, " ");
 	const normalized = withoutSafeRedir.replace(ALLOWED_INSPECT_ENV_VARS_RE, "");
-	if (FORBIDDEN_INSPECT_SHELL_RE.test(normalized)) return false;
-	if (LONE_AMPERSAND_RE.test(normalized)) return false;
+	if (FORBIDDEN_INSPECT_SHELL_RE.test(normalized)) return null;
 
 	const segments: string[][] = [];
 	let curSeg: string[] = [];
@@ -1897,17 +1939,9 @@ function isStrictReadOnlyInspectBash(cmd: string): boolean {
 			inToken = false;
 		}
 	};
-	const pushSeg = (): boolean => {
-		pushTok();
-		if (curSeg.length === 0) return false;
-		segments.push(curSeg);
-		curSeg = [];
-		return true;
-	};
 	for (let i = 0; i < withoutSafeRedir.length; i++) {
 		const ch = withoutSafeRedir[i];
 		if (quote !== null) {
-			if (ch === "\n") return false;
 			if (ch === quote) quote = null;
 			else curTok += ch;
 			continue;
@@ -1917,18 +1951,12 @@ function isStrictReadOnlyInspectBash(cmd: string): boolean {
 			inToken = true;
 			continue;
 		}
-		if (ch === "|" || ch === "&" || ch === ";" || ch === "\n") {
-			if (ch === "&" && withoutSafeRedir[i + 1] !== "&") return false;
-			if (ch === "\n") {
-				pushTok();
-				if (curSeg.length > 0) {
-					segments.push(curSeg);
-					curSeg = [];
-				}
-				continue;
-			}
-			if (!pushSeg()) return false;
-			if ((ch === "&" || ch === "|") && withoutSafeRedir[i + 1] === ch) i++;
+		if (ch === "|") {
+			if (withoutSafeRedir[i + 1] === "|") return null;
+			pushTok();
+			if (curSeg.length === 0) return null;
+			segments.push(curSeg);
+			curSeg = [];
 			continue;
 		}
 		if (ch === " " || ch === "\t") {
@@ -1938,22 +1966,56 @@ function isStrictReadOnlyInspectBash(cmd: string): boolean {
 		curTok += ch;
 		inToken = true;
 	}
-	if (quote !== null) return false;
+	if (quote !== null) return null;
 	pushTok();
-	if (curSeg.length > 0) segments.push(curSeg);
-	if (segments.length === 0) return false;
+	if (curSeg.length === 0) return null;
+	segments.push(curSeg);
 
-	for (const seg of segments) {
-		const head = seg[0];
-		if (!STRICT_READONLY_INSPECT_COMMANDS.has(head)) return false;
-		const allowGlob = STRICT_READONLY_META_COMMANDS.has(head);
+	const [primary, ...filters] = segments;
+	const head = primary[0];
+	if (!STRICT_READONLY_DIR_COMMANDS.has(head) && !STRICT_READONLY_FILE_COMMANDS.has(head)) return null;
+
+	const operands: string[] = [];
+	let afterDoubleDash = false;
+	for (let i = 1; i < primary.length; i++) {
+		const tok = primary[i];
+		if (!afterDoubleDash && tok === "--") {
+			afterDoubleDash = true;
+			continue;
+		}
+		if (!afterDoubleDash && tok.startsWith("-") && tok.length > 1) {
+			if (!isSafeInspectOption(head, tok)) return null;
+			continue;
+		}
+		if (tok === ".." || /(^|\/)\.\.(\/|$)/.test(tok)) return null;
+		operands.push(tok);
+	}
+
+	for (const seg of filters) {
+		const filterHead = seg[0];
+		if (!STRICT_READONLY_PIPE_FILTERS.has(filterHead)) return null;
+		let expectNumericArg = false;
 		for (let i = 1; i < seg.length; i++) {
 			const tok = seg[i];
-			if (tok === ".." || /(^|\/)\.\.(\/|$)/.test(tok)) return false;
-			if (!allowGlob && GLOB_CHAR_RE.test(tok)) return false;
+			if (expectNumericArg) {
+				if (!PURE_INT_ARG_RE.test(tok)) return null;
+				expectNumericArg = false;
+				continue;
+			}
+			if (tok === "--") return null;
+			if (tok.startsWith("-") && tok.length > 1) {
+				if (!isSafeInspectOption(filterHead, tok)) return null;
+				if ((filterHead === "head" || filterHead === "tail") && (tok === "-n" || tok === "-c" || tok === "--lines" || tok === "--bytes")) {
+					expectNumericArg = true;
+				}
+				continue;
+			}
+			return null;
 		}
+		if (expectNumericArg) return null;
 	}
-	return true;
+
+	return { head, operands };
 }
 
 function selfProtectCheck(
@@ -2015,7 +2077,24 @@ function selfProtectCheck(
 					return { verdict: "deny", reason: `self-protection layer (#54): command touches the gate's verdict audit records — agent reads are denied (untrusted raw model output inside); view them outside pi` };
 				}
 			}
-			if (toolName === "bash" && isStrictReadOnlyInspectBash(cmd)) {
+			const readOnly = toolName === "bash" ? parseStrictReadOnlyInspectBash(cmd) : null;
+			if (readOnly !== null) {
+				if (readOnly.operands.length === 0 && isProtectedReadPath(cwd, cwd, prot, false)) {
+					return { verdict: "deny", reason: `self-protection layer (#54): command touches the gate's verdict audit records — agent reads are denied (untrusted raw model output inside); view them outside pi` };
+				}
+				for (const rawOp of readOnly.operands) {
+					const op = expandSelfProtectEnvVars(rawOp, prot);
+					if (prot.bashPatterns.some((re) => re.test(op))) {
+						return { verdict: "deny", reason: `self-protection layer (ADR-0001): command touches the permission gate's own files — user-editable only` };
+					}
+					if (isProtectedReadPath(op, cwd, prot, false)) {
+						return { verdict: "deny", reason: `self-protection layer (#54): command touches the gate's verdict audit records — agent reads are denied (untrusted raw model output inside); view them outside pi` };
+					}
+					const opKind = classifyProtectedWritePath(op, cwd, prot);
+					if (opKind === "gate" && !(STRICT_READONLY_DIR_COMMANDS.has(readOnly.head) && isExtRootSelf(op, cwd, prot))) {
+						return { verdict: "deny", reason: `self-protection layer (ADR-0001): command touches the permission gate's own files — user-editable only` };
+					}
+				}
 				return null;
 			}
 			if (prot.gateDirMutationBashPatterns.some((re) => re.test(cmd))) {
@@ -2032,14 +2111,13 @@ function selfProtectCheck(
 			if (siblingHit) {
 				if (siblingPolicy === "ask") {
 					return {
-						verdict: "ask",
-						askSource: "sibling-extension",
-						reason: "self-protection layer (ADR-0001): command touches Pi's auto-loaded extensions directory (in-process code); human confirmation required",
+						verdict: "deny",
+						reason: `self-protection layer (ADR-0001): shell commands modifying Pi's auto-loaded extensions directory stay denied even with "siblingExtensionsPolicy": "ask" (only structured write/edit tools support confirmation) — use write/edit or run manually outside pi`,
 					};
 				}
 				return {
 					verdict: "deny",
-					reason: `self-protection layer (ADR-0001): command touches Pi's auto-loaded extensions directory (in-process code that can bypass or modify pi-verdict); agent-side access is denied by default — develop in a separate project with \`pi -e\`, run manually outside pi, or set "siblingExtensionsPolicy": "ask" in pi-verdict.json`,
+					reason: `self-protection layer (ADR-0001): command touches Pi's auto-loaded extensions directory (in-process code that can bypass or modify pi-verdict); agent-side access is denied by default — develop in a separate project with \`pi -e\`, run manually outside pi, or set "siblingExtensionsPolicy": "ask" in pi-verdict.json (for confirmed write/edit)`,
 				};
 			}
 			return null;
@@ -2061,15 +2139,13 @@ function selfProtectCheck(
 				const snippet = siblingMatch.slice(0, 200);
 				if (siblingPolicy === "ask") {
 					return {
-						verdict: "ask",
-						askSource: "sibling-extension",
-						reason: `self-protection layer (ADR-0001): ${snippet} touches Pi's auto-loaded extensions directory (in-process code); human confirmation required`,
-						targetPath: snippet,
+						verdict: "deny",
+						reason: `self-protection layer (ADR-0001): ${snippet} touches Pi's auto-loaded extensions directory; MCP and custom tool access stays denied even with "siblingExtensionsPolicy": "ask" (only structured write/edit tools support confirmation) — use write/edit or edit manually outside pi`,
 					};
 				}
 				return {
 					verdict: "deny",
-					reason: `self-protection layer (ADR-0001): ${snippet} touches Pi's auto-loaded extensions directory (in-process code that can bypass or modify pi-verdict); agent-side access is denied by default — develop in a separate project with \`pi -e\`, edit manually outside pi, or set "siblingExtensionsPolicy": "ask" in pi-verdict.json`,
+					reason: `self-protection layer (ADR-0001): ${snippet} touches Pi's auto-loaded extensions directory (in-process code that can bypass or modify pi-verdict); agent-side access is denied by default — develop in a separate project with \`pi -e\`, edit manually outside pi, or set "siblingExtensionsPolicy": "ask" in pi-verdict.json (for confirmed write/edit)`,
 				};
 			}
 			return null;
