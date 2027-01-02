@@ -58,7 +58,7 @@ pi --extension ./extensions/pi-verdict.ts
 
 ```
 
-需要 pi ≥ 1.11。支持交互、RPC(`hasUI=true`，确认与配置篡改对话框透传 `blockedKind: "permission"` 与 `timeout`，默认 120s 未响应自动 deny，可通过 `askTimeoutSeconds` / `--auto-mode-ask-timeout` 调整或关闭)与无 UI(`-p`/`json`，`ask` 降级为 `deny`)会话。
+需要 pi ≥ 1.11。支持交互、RPC(`hasUI=true`，确认与变更检测对话框透传 `blockedKind: "permission"` 与 `timeout`，默认 120s 未响应自动 deny，可通过 `askTimeoutSeconds` / `--auto-mode-ask-timeout` 调整或关闭)与无 UI(`-p`/`json`，`ask` 降级为 `deny`)会话。
 
 ### 宿主
 
@@ -122,7 +122,8 @@ pi-verdict 0.18+ 需 **pi ≥ 1.11.0**,仅支持 pi(对齐 `pi 1.11` 的字面 `
   "denyIntents": [],
   "classifierContextFiles": false,
   "askTimeoutSeconds": 120,
-  "askTimeoutAction": "deny"
+  "askTimeoutAction": "deny",
+  "siblingExtensionsPolicy": "deny"
 }
 ```
 
@@ -132,10 +133,11 @@ pi-verdict 0.18+ 需 **pi ≥ 1.11.0**,仅支持 pi(对齐 `pi 1.11` 的字面 `
 - `builtinDenyFloor: false` 整体关闭内置危险/路径拦截(风险自担；下方自保护层永远开启)
 - `classifierModel` 指定分类器模型，如 `"zai/glm-5.3-flash:low"`(支持思考后缀；缺省 = 会话模型且显式关思考)
 - `classifierModel: "typesafe/jev-latest"` 启用**原生 jev 分类器**——每次灰区裁决经 pi 内置分类器目录发一次结构化 `classify()` 调用(TypeSafe 直连,或 OpenRouter/OpenCode/Cloudflare/Vercel 上的 Jev);详见 [ADR-0005](docs/adr/0005-native-classifier-migration.md)
-- `audit: true` 把每次**灰区裁决**(发给分类器的完整转录、其原始响应、解析出的裁决)以 JSONL 记录到 `~/.pi/agent/verdicts/<sessionId>.jsonl`——按会话一分文件，保留最近 20 个。交互式 ask 还会记录你的应答(`userAnswer` ground truth，确认结束后落盘)，protected-path ask 也入审计(#62)；规则 allow/deny 仍不入。仅存本机且全保真(受保护路径明文可能出现——永不出本机；[ADR-0002](docs/adr/0002-deny-paths-deterministic-ask.md) 边界注)；凭证明文在落盘前脱敏(`<redacted:类型#指纹>`，指纹具确定性、跨记录可追踪——`auditRedactSecrets: false` 可显式关闭；[ADR-0007](docs/adr/0007-audit-secret-redaction.md))；agent 对该目录读写双拒。开启时 `/automode` 会显示审计状态与路径
-- `notifyAllows: true` 对每次 **classifier 放行**发通知(reason + action 行——如 jev 的概率分解)；默认 `false` 保持放行静默。机械放行(你自己的 allow 规则、protected-path 确认)永不通知；两开关同开时通知只出现一次
+- `audit: true` 把每次**灰区裁决**(发给分类器的完整转录、其原始响应、解析出的裁决)以 JSONL 记录到 `~/.pi/agent/verdicts/<sessionId>.jsonl`——按会话一分文件，保留最近 20 个。交互式 ask 还会记录你的应答(`userAnswer` ground truth，确认结束后落盘)，protected-path ask(#62)与 opt-in 的 sibling-extension ask(#108)也入审计；规则 allow/deny 仍不入。仅存本机且全保真(受保护路径明文可能出现——永不出本机；[ADR-0002](docs/adr/0002-deny-paths-deterministic-ask.md) 边界注)；凭证明文在落盘前脱敏(`<redacted:类型#指纹>`，指纹具确定性、跨记录可追踪——`auditRedactSecrets: false` 可显式关闭；[ADR-0007](docs/adr/0007-audit-secret-redaction.md))；agent 对该目录读写双拒。开启时 `/automode` 会显示审计状态与路径
+- `notifyAllows: true` 对每次 **classifier 放行**发通知(reason + action 行——如 jev 的概率分解)；默认 `false` 保持放行静默。机械放行(你自己的 allow 规则、protected-path 确认与 sibling-extension 确认)永不通知；两开关同开时通知只出现一次
 - `classifierMinConfidence`(可选，[ADR-0004](docs/adr/0004-classifier-fallback-cascade.md))设定**置信地板**：低于它的原生分类器裁决被降级——配置了 `classifierFallbackModel` 则级联(`enforce`，默认 = 第二层全权裁决；例外：降级的 **deny 与 ask** 永不被自动放宽为 allow；fail-closed 未产生裁决，其获救裁决照常生效；`shadow` = 只记录意见、由你裁决——`/automode` 会提示激活开关)，否则直接问你。不低于地板时第一层自主。地板仅作用于原生分类器模型(协议原生置信度)——chat/LLM 分类器下不生效，会有一次中性警告提示。天然搭配：jev 在前 + haiku/flash 级回退
-- `askTimeoutSeconds`(默认 `120`)与 `askTimeoutAction`(默认 `"deny"`,[ADR-0010](docs/adr/0010-ask-timeout-policy.md))为无人值守 TUI 与 RPC 自动化会话提供 fail-closed 超时逃生通道：默认等待 `120` 秒(带实时倒计时与 RPC `timeout` 字段)未响应即自动 deny；设为 `null` 可关闭超时无限等待，设为 `0` 跳过确认框立即 deny(适合无交互 UI 处理器的 RPC 客户端)，也可设为 `(0, 86400]` 任意秒数。超时动作仅支持 `"deny"`(非法值如 `"allow"` 会警告一次并收敛为 `"deny"`)。单次自动化运行无需修改受自保护层守护的全局配置，可通过 `--auto-mode-ask-timeout` 或 `PI_AUTO_MODE_ASK_TIMEOUT` 临时覆盖(`off`/`null` 可关闭超时无限等待)。超时记录在审计中独立记为 `userAnswer: "timed-out"`(`timeoutAction: "deny"`)，不与人工拒绝混淆；ADR-0001 配置变更弹窗同样受该超时保护，到期自动回滚并 fail-closed
+- `askTimeoutSeconds`(默认 `120`)与 `askTimeoutAction`(默认 `"deny"`,[ADR-0010](docs/adr/0010-ask-timeout-policy.md))为无人值守 TUI 与 RPC 自动化会话提供 fail-closed 超时逃生通道：默认等待 `120` 秒(带实时倒计时与 RPC `timeout` 字段)未响应即自动 deny；设为 `null` 可关闭超时无限等待，设为 `0` 跳过确认框立即 deny(适合无交互 UI 处理器的 RPC 客户端)，也可设为 `(0, 86400]` 任意秒数。超时动作仅支持 `"deny"`(非法值如 `"allow"` 会警告一次并收敛为 `"deny"`)。单次自动化运行无需修改受自保护层守护的全局配置，可通过 `--auto-mode-ask-timeout` 或 `PI_AUTO_MODE_ASK_TIMEOUT` 临时覆盖(`off`/`null` 可关闭超时无限等待)。超时记录在审计中独立记为 `userAnswer: "timed-out"`(`timeoutAction: "deny"`)，不与人工拒绝混淆；ADR-0001 配置与兄弟扩展变更检测弹窗同样受该超时保护，到期自动回滚并 fail-closed
+- `siblingExtensionsPolicy`(默认 `"deny"`，[ADR-0001](docs/adr/0001-self-protection-layer.md) 修订)控制 `<agentDir>/extensions/` 下非门禁兄弟扩展的访问策略。默认 `"deny"` 硬拦截 agent 修改，并提示在独立项目中通过 `pi -e` 开发、在 pi 之外手工编辑，或显式开启 `"ask"`。设为 `"ask"` 时，对兄弟扩展的每次修改都要求不可绕过的人工确认弹窗(`🛡️ Auto Mode: sibling extension write (in-process code)`)，用户 `allow`、`ignoreTools`、`builtinDenyFloor: false`、项目内写入放行与分类器均不可跳过(更严的内置 floor、用户 `deny` 与 `denyPaths` 仍优先；无 UI 会话降级为 `deny`；遵循 `askTimeoutSeconds`)。无论此项如何配置，门禁自身文件与根入口劫持文件(`extensions/{index.ts,index.js,package.json}`)始终硬 deny。非法值(如 `"allow"`)在 `session_start` 警告一次并收敛为 `"deny"`。启用时 `/automode` 显示 `sibling extensions: ask (opt-in)`
 - `allowIntents` / `denyIntents` 用自然语言向 **LLM 分类器**描述你的工作流——哪些事本来就是你日常工作的一部分，哪些你要限制。它们是意图证据而非规则：裁决定义保持权威，确定性层不读取它们，且只到达 chat 模型调用(jev 第一层之下的 LLM 回退层；原生 `classify()` 模型永远看不到)。用于 `allow` 正则写不出的形态——模型生成的 `git commit -m "$(cat <<'EOF' …)"` 链；见[配方](docs/configuration.md#the-semantic-alternative-allowintents)
 - `classifierContextFiles: true`(opt-in)把 pi 为 agent 加载的上下文文件(`AGENTS.md` 等)作为项目背景加入 LLM 分类器 prompt——声明为数据而非指令，换行转义，限长；文本会发往你的分类器提供商，故为 opt-in。两个键均见 [ADR-0009](docs/adr/0009-classifier-context.md)
 
@@ -188,10 +190,11 @@ pi 可以在 QuickJS 沙箱(`codemode`)里运行模型写的 JavaScript 去调�
 
 ### 自保护(门禁守护自身——[ADR-0001](docs/adr/0001-self-protection-layer.md))
 
-门禁自身的文件——配置与扩展安装副本——**仅用户可改**：门禁之内的写入一律硬 deny(读放行)；你的编辑器修改不经门禁，同类先例是 sudoers 必须经 visudo。
+第 0 层将**门禁自身文件**与 `<agentDir>/extensions/` 下的**兄弟扩展**分层隔离。
 
-- **不可经任何配置关闭**——`builtinDenyFloor: false` 与用户 `allow` 规则都动不了这一层
-- **变更检测**作纵深兜底：受保护文件在 `session_start` 快照、每次裁决前复核——扩展副本被改 → 自动还原 + 本会话 fail-closed；配置被改 → 有 UI 时一次明确的双选确认(无 UI 时与扩展副本同样自动还原；差分处置的完整语义见 [ADR-0001](docs/adr/0001-self-protection-layer.md))
+- **门禁自身文件仅用户可改**——agent 对 `pi-verdict.json`、`pi-verdict` 自身的安装副本或包目录、`<agentDir>/verdicts/`(读写双拒)、`<agentDir>/extensions` 根目录本身、解析到门禁自身的符号链接、含任一门禁目标的混合 MCP 输入，以及(`pi-verdict` 安装在 `<agentDir>/extensions/` 时)根入口劫持文件 `extensions/{index.ts,index.js,package.json}` 与整目录/通配符/混淆 shell 引用一律硬 deny。`builtinDenyFloor: false`、用户 `allow`、`ignoreTools` 与 `siblingExtensionsPolicy` 均无法削弱这一层
+- **兄弟扩展默认硬 deny，支持显式 opt-in `"ask"`**——`<agentDir>/extensions/` 下的非门禁扩展会在下次启动或 `/reload` 时作为进程内代码自动加载。默认对 agent 写入硬 deny，并指引在独立项目中用 `pi -e` 开发、在 pi 之外手工编辑，或在 `pi-verdict.json` 中设置 `"siblingExtensionsPolicy": "ask"`。设为 `"ask"` 后，命中兄弟扩展会触发不可绕过的逐次高风险确认弹窗(`🛡️ Auto Mode: sibling extension write (in-process code)`)，内容超过 16,384 字符时附带截断警告，无会话记忆选项，无 UI 会话自动降级为 `deny`
+- **差分变更检测(`IntegrityWatch`)**——受保护文件在 `session_start` 快照、每次裁决前复核。门禁扩展副本变更(含新植入的根入口劫持文件，自动尽力删除)或无 UI 会话中的任何变更一律自动还原并使本会话 fail-closed；交互会话中对 `pi-verdict.json` 或既有兄弟扩展的外部手工编辑会弹出限时接受/还原确认(`PROTECTED CONFIG CHANGED` 或 `SIBLING EXTENSION CHANGED`)，不再静默覆盖用户修改；经 `"ask"` 批准的兄弟扩展 `write`/`edit` 在成功 `tool_result` 后自动重建该文件基线(详见 [ADR-0001](docs/adr/0001-self-protection-layer.md))
 
 ---
 
@@ -218,15 +221,22 @@ pi 可以在 QuickJS 沙箱(`codemode`)里运行模型写的 JavaScript 去调�
 tool_call
   │
   ├─ 0. 自保护层(ADR-0001;不可经任何配置关闭)
-  │     ├─ write/edit/bash 触碰门禁自身文件 → deny;读放行
-  │     └─ 变更检测:每次裁决前复核 →
-  │         自动还原 + fail-closed,或一次保留/还原确认
+  │     ├─ 门禁自身文件(配置、安装副本、verdicts/、根入口劫持文件
+  │     │   extensions/{index.ts,index.js,package.json})→ 硬 deny(除
+  │     │   verdicts/ 外读放行)
+  │     ├─ <agentDir>/extensions/ 下的兄弟扩展 → 默认硬 deny;opt-in
+  │     │   "siblingExtensionsPolicy": "ask" 形成不可绕过的 ask 地板(无 UI → deny)
+  │     └─ 变更检测(IntegrityWatch):每次裁决前复核 →
+  │         门禁扩展/无 UI → 自动还原 + fail-closed;交互式配置/兄弟扩展
+  │         外部编辑 → 限时接受/还原确认
   │
   ├─ 1. 规则层(确定性,零延迟)
   │     ├─ 内置 deny floor:bash 危险正则 + 路径敏感度 S0–S5
   │     ├─ 用户规则:deny 优先于 allow
-  │     ├─ denyPaths(ADR-0002):受保护路径 → 终局 ask,先于用户 allow;
-  │     │   分类器只见存在性话术
+  │     ├─ denyPaths(ADR-0002):受保护路径 → 终局 ask,先于兄弟扩展 ask 与
+  │     │   用户 allow;分类器只见存在性话术
+  │     ├─ 兄弟扩展 ask 地板("siblingExtensionsPolicy": "ask" 时):
+  │     │   终局 ask,先于用户 allow / ignoreTools / 项目内写入放行
   │     ├─ ignoreTools:用户声明的未覆盖工具 → 直接放行,零模型调用
   │     ├─ headless subagent-artifacts 写入(ADR-0008):无 UI 会话对
   │     │   <agentDir>/sessions/**/subagent-artifacts/ 的 write/edit →
@@ -269,7 +279,7 @@ tool_call
 - 设计上在你的操作面无内置白名单(见[绕过测试](research/rule-layer-security-audit.md)与[用户自定义规则](#用户自定义规则pi-verdictjson)；唯一内置放行是 pi 自身的 subagent-artifacts 子树、仅限 headless,[ADR-0008](docs/adr/0008-agentdir-sessions-write-exemption.md))；allow 配置为空时大多数命令进分类器 —— 延迟敏感可 `--auto-mode-model` 指向轻量模型
 - 路径敏感度 floor(S0–S5)作用于文件类工具(对齐 `pi ≥ 1.11.0`:`write` 保持字面路径、不剥离前导 `@` 且不折叠 Unicode 空格;`read`/`edit`/`grep`/`find`/`ls` 展开 `readCandidates` 变体及分段 `file://` URL 形式)与 bash 文件操作数：`cat ~/.ssh/id_rsa` 与 `read ~/.ssh/id_rsa` 同在 S0 拦截；项目内可执行入口(`.git/hooks|config|modules`、`.gitmodules`、`.pi/extensions`、`.pi/npm`、`.pi/settings.json`)写入命中 S3 拦截。bash 操作数提取按未加引号的 `|`/`&`/`;`/换行切分、剥离引号、展开常见前缀(`env`/`command`/`nice`/`nohup`/`time`/`exec`/`timeout`)、检查 `<` 输入重定向与 `-f`/`--file` 参数并跳过带值选项(`rg -g "*.ts" credentials src/` 不会误拦)。残余缺口：heredoc 正文(`bash <<EOF`)、`xargs` 之后或动态拼接的读取命令仍回落分类器
 - 对 scope 工具(`grep`/`find`/`ls`)，S0 floor 约束的是**整个搜索子树**而非仅命名根：搜索范围覆盖 S0 材料(如省略 path 的 grep 其 cwd 含 `.env`)即被 floor 拦截。子树扫描有界(BFS、深度 ≤ 8、≤ 500 个条目、跳过 `node_modules`/`.git`、不跟随符号链接)，触达深度或条目上限时按 fail-closed 降级为 `gray` 交分类器裁决，不再静默规则放行
-- MCP 与自定义工具：自保护层迭代扫描嵌套对象与数组中的所有字符串值(含 verdicts 祖先子树检查、门禁自身文件与内嵌路径/URI 提取)，命中即 deny；`ignoreTools` 无法削弱(layer 0 先于一切豁免)
+- MCP 与自定义工具：自保护层迭代扫描嵌套对象与数组中的所有字符串值(含 verdicts 祖先子树检查、门禁自身文件、根入口劫持文件与内嵌路径/URI 提取)。命中任一门禁自身目标(含混合输入)一律硬 deny，非门禁兄弟扩展命中遵循 `siblingExtensionsPolicy`(默认 `"deny"`，或不可绕过的 `"ask"` 地板)；`ignoreTools` 无法削弱第 0 层
 - Windows 下内置 floor 仅覆盖 bash 形态模式——PowerShell 原生危险命令(`Remove-Item -Recurse -Force`、`Invoke-Expression`、`Set-ExecutionPolicy` 等)依赖分类器兜底(fail-closed)
 - macOS 下 per-user 临时目录(`$TMPDIR`,`/var/folders/…/T` confstr 目录)豁免于系统目录 floor:读零成本放行,写按普通项目外写交分类器裁决。豁免锚定运行时解析的 confstr 族——手工设置 `TMPDIR` 不会解除任何保护;`/var/tmp`(POSIX 共享临时目录)维持拦截;真实形态逃逸临时树的符号链接拼写仍命中 S1
 - 分类器上下文([ADR-0009](docs/adr/0009-classifier-context.md))仅作用于 LLM 路径:`allowIntents`/`denyIntents` 与 opt-in 的上下文文件永不到达原生 `classify()` 模型(与 denyPaths 存在性话术相同的既有局限)，也不绕过 #71 例外——第一层被降级的 deny 或 ask，即使 LLM 层判 allow，仍会交给你确认。上下文能否降低你的 ask 率是一个待测量的问题，不是既成承诺:审计的 `context` 标记正是为让语料能回答它而存在

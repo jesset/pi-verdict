@@ -14,19 +14,19 @@ Auto Mode 门禁的启用状态:会话内存态,默认开启。有三个操作�
 
 ### 判定管线 (adjudication pipeline)
 
-从 tool_call 到三态裁决的完整判定流程,按序:自保护层 → 内置 floor → 用户 deny → denyPaths ask → 用户 allow → 灰区交分类器(未覆盖工具的 ignoreTools 命中先于灰区直接放行);ask 降级(无 UI → deny)与 fail-closed 内建于管线语义。实现形态:`adjudicate(session, call, env) → Verdict` 纯函数——零 UI 依赖的 deep module,表现(notify/confirm/select)由扩展 handler 承担。变更检测(门禁完整性)是管线前置的独立关注点,不属于判定管线。_Avoid_: 裁决管线(全仓统一用「判定管线」)。
+从 tool_call 到三态裁决的完整判定流程,按序:自保护层(门禁自身文件与默认兄弟扩展硬 deny)→ 内置 floor → 用户 deny → denyPaths ask → 兄弟扩展 ask 地板(仅 `siblingExtensionsPolicy: "ask"` 启用时生效)→ 用户 allow → 灰区交分类器(未覆盖工具的 ignoreTools 命中先于灰区直接放行,但不可绕过自保护层与兄弟扩展 ask 地板);ask 降级(无 UI → deny)与 fail-closed 内建于管线语义。实现形态:`adjudicate(session, call, env) → Verdict` 纯函数——零 UI 依赖的 deep module,表现(notify/confirm/select)由扩展 handler 承担。变更检测(门禁完整性)是管线前置的独立关注点,不属于判定管线。_Avoid_: 裁决管线(全仓统一用「判定管线」)。
 
 ### 裁决 (verdict)
 
-对单次工具调用的判定结果。由 `tool_call` 钩子产出,放行则不做干预,拦截则返回 `{ block: true, reason }`。运行时载体为 `Verdict` 值对象(verdict / reason / detail / source / degraded):`detail` 为 UI-only 明文(受保护路径仅入本地确认框,ADR-0002 零泄漏承诺),`source` 区分 rule / protected-path / classifier / fail-closed,`degraded` 标记 ask 降级产物。
+对单次工具调用的判定结果。由 `tool_call` 钩子产出,放行则不做干预,拦截则返回 `{ block: true, reason }`。运行时载体为 `Verdict` 值对象(verdict / reason / detail / source / degraded):`detail` 为 UI-only 明文(受保护路径仅入本地确认框,ADR-0002 零泄漏承诺),`source` 区分 rule / protected-path / sibling-extension / classifier / fail-closed,`degraded` 标记 ask 降级产物。
 
 ### 通知 (verdict notification)
 
-门禁对用户的信息呈现通道,只承载**值得注意的判断**:deny/ask 恒通知;classifier 的 allow 经用户规则 `notifyAllows`(默认关)开启;机械放行恒静默——rule allow 是用户自己声明的正则回显,protected-path confirm 的可见性即确认框本身。与「裁决审计」分工:通知负责判断,审计日志负责完整记录。debug 开关(flag/env)使每次裁决全量通知(含放行),与 `notifyAllows` 正交;两者同开时 classifier allow 通知只呈现一条。
+门禁对用户的信息呈现通道,只承载**值得注意的判断**:deny/ask 恒通知;classifier 的 allow 经用户规则 `notifyAllows`(默认关)开启;机械放行恒静默——rule allow 是用户自己声明的正则回显,protected-path 与 sibling-extension 确认的可见性即确认框本身。与「裁决审计」分工:通知负责判断,审计日志负责完整记录。debug 开关(flag/env)使每次裁决全量通知(含放行),与 `notifyAllows` 正交;两者同开时 classifier allow 通知只呈现一条。
 
 ### 裁决审计 (verdict audit records)
 
-灰区裁决的 opt-in JSONL 决策记录(#54)。`pi-verdict.json` 的 `"audit": true` 开启;每条记录自包含(时间戳/会话 id/cwd/模型/工具与输入/action 行/思考级别/完整转录/原始响应/解析裁决/来源/降级标记),按会话落 `<agentDir>/verdicts/<sessionId>.jsonl`(目录权限 `0o700`、文件权限 `0o600`),保留最近 20 个。#62 起审计面扩至 protected-path ask——其用户应答是对 denyPaths 声明质量的反馈;#71 起 enforce 获救的 fail-closed 行顶层 verdict 落生效裁决(source 仍为 fail-closed,原始第一层故障诊断保留在 `firstLayerError`),其余行顶层语义不变——且交互式 ask 记录 ground truth(`userAnswer`/`answeredAt` 于确认应答后落盘,`ts` 仍为裁决时间;ADR-0010 起交互式 ask 超时记为 `userAnswer: "timed-out"` 并附 `timeoutAction: "deny"`,与人工 `allowed`/`declined` 严格区分;确认中途会话中断丢该条,已接受的代价);规则层 allow/deny 仍不入审计。observe-only:append-only、永不回流裁决输入;全保真(受保护路径明文仅存本地,ADR-0002 边界注;凭证明文经**审计脱敏**处置);目录对 agent 读写双拒(记录含不可信原始输出);写失败 fail-soft 不影响裁决。ADR-0009 起 LLM(chat)路径的记录带 `context` 标记(`intents`/`contextFiles`/注入文本 `digest`,回退层在 `fallback.context`)——记录「这次调用被给予了什么」,供**分类器上下文**的有效性分段评估;原生路径与规则、受保护路径记录无此字段。
+灰区裁决的 opt-in JSONL 决策记录(#54)。`pi-verdict.json` 的 `"audit": true` 开启;每条记录自包含(时间戳/会话 id/cwd/模型/工具与输入/action 行/思考级别/完整转录/原始响应/解析裁决/来源/降级标记),按会话落 `<agentDir>/verdicts/<sessionId>.jsonl`(目录权限 `0o700`、文件权限 `0o600`),保留最近 20 个。#62 起审计面扩至 protected-path ask——其用户应答是对 denyPaths 声明质量的反馈;#108 起 opt-in 的 sibling-extension ask 亦入审计(`source: "sibling-extension"`);#71 起 enforce 获救的 fail-closed 行顶层 verdict 落生效裁决(source 仍为 fail-closed,原始第一层故障诊断保留在 `firstLayerError`),其余行顶层语义不变——且交互式 ask 记录 ground truth(`userAnswer`/`answeredAt` 于确认应答后落盘,`ts` 仍为裁决时间;ADR-0010 起交互式 ask 超时记为 `userAnswer: "timed-out"` 并附 `timeoutAction: "deny"`,与人工 `allowed`/`declined` 严格区分;确认中途会话中断丢该条,已接受的代价);规则层 allow/deny 仍不入审计。observe-only:append-only、永不回流裁决输入;全保真(受保护路径明文仅存本地,ADR-0002 边界注;凭证明文经**审计脱敏**处置);目录对 agent 读写双拒(记录含不可信原始输出);写失败 fail-soft 不影响裁决。ADR-0009 起 LLM(chat)路径的记录带 `context` 标记(`intents`/`contextFiles`/注入文本 `digest`,回退层在 `fallback.context`)——记录「这次调用被给予了什么」,供**分类器上下文**的有效性分段评估;原生路径与规则、受保护路径、兄弟扩展记录无此字段。
 
 ### 审计脱敏
 
@@ -70,11 +70,11 @@ ADR-0009。注入 **LLM(chat 路径)**分类器 prompt 的两类附加背景,均
 
 ### 自保护层 (self-protection layer)
 
-判定管线中**不可经任何配置豁免**的内置 deny 规则集,保护对象是门禁自身的完整性(用户规则配置文件与扩展安装副本;0.12 及以前另含随包分发的 jev 适配器副本,该文件已随适配器退役消失)。与用户规则相对:后者可自由增删,前者连 `builtinDenyFloor: false` 也不能关闭。语义依据:门禁之内一切写入按定义均由 agent 发起,故受保护路径对工具调用恒 deny;用户在门禁之外(编辑器等)修改不受影响。_Avoid_: 黑名单(该词保留给用户规则的 deny 正则)。
+判定管线中**不可经任何配置豁免**的门禁完整性保护层(ADR-0001;#108 起分层隔离门禁自身目标与兄弟扩展)。**门禁自身目标**(用户规则配置文件 `pi-verdict.json`、扩展安装副本或包目录、`verdicts/` 读写双拒、`<agentDir>/extensions` 根目录本身、解析到门禁自身的符号链接、含任一门禁目标的混合 MCP 输入,以及 `pi-verdict` 安装于 `<agentDir>/extensions/` 时的根入口劫持文件 `index.ts`/`index.js`/`package.json` 与整目录/通配符/混淆 shell 引用;0.12 及以前另含已退役的 jev 适配器副本)恒硬 deny,连 `builtinDenyFloor: false`、用户 `allow` 或 `ignoreTools` 也不能关闭或绕过。**非门禁兄弟扩展**(`<agentDir>/extensions/` 下的其它扩展路径)由 `siblingExtensionsPolicy` 控制:默认 `"deny"`,显式 opt-in `"ask"` 时形成不可绕过的人工确认地板(高风险弹窗提示进程内代码权限与 `16384` 字符截断警告、无会话记忆选项、无 UI 降级 deny、遵循 ADR-0010 超时;更严的内置 floor、用户 `deny` 与 `denyPaths` 仍优先;非法值警告一次并收敛为 `"deny"`)。用户在门禁之外(编辑器等)的修改不受影响。_Avoid_: 黑名单(该词保留给用户规则的 deny 正则)。
 
 ### 变更检测 (tamper detection)
 
-对受保护文件的完整性复核,作为规则层拦截可被绕过(命令混淆、MCP 旁路)时的纵深兜底。会话内:启动时快照,每次裁决前复核;不一致时差分处置——扩展副本被改或无 UI → 从快照**自动还原** + 本会话 fail-closed;仅配置文件被改且有 UI → **确认式**(保留 = 重建基线照常,还原 = 回滚 + fail-closed)。跨会话基线(持久哈希 + 启动比对确认)为二期。
+对受保护文件的完整性复核,作为规则层拦截可被绕过(命令混淆、MCP 旁路)时的纵深兜底。会话内:启动时快照,每次裁决前复核;不一致时按 `WatchKind`(`config` / `gate-extension` / `sibling-extension`)差分处置——门禁扩展副本变更(含新植入的根入口劫持文件 `extensions/{index.ts,index.js,package.json}`,自动尽力删除)或无 UI → 从快照**自动还原** + 本会话 fail-closed;交互会话中仅配置文件和/或既有兄弟扩展发生外部变更 → **确认式**(`ctx.ui.select` 限时双选,接受仅重建已确认变更子集的基线、永不覆盖并发门禁扩展基线,拒绝/关闭/超时则回滚 + fail-closed)。经 `"siblingExtensionsPolicy": "ask"` 批准的兄弟扩展 `write`/`edit` 在成功 `tool_result` 后自动重建对应文件基线(失败调用不重建)。跨会话基线(持久哈希 + 启动比对确认)为二期。
 
 ### 灰区 (gray zone)
 
@@ -118,7 +118,7 @@ ADR-0009。注入 **LLM(chat 路径)**分类器 prompt 的两类附加背景,均
 
 ### ask 超时策略 (ask timeout policy)
 
-针对有 UI 会话(`hasUI=true`,含无人值守 TUI 与未实现 UI 应答的 RPC 客户端)的 fail-closed 防阻塞机制(ADR-0010)。采用正交双键配置:`askTimeoutSeconds`(默认 `120` = 等待 120 秒超时后拦截,`null` = 无限等待,`0` = 跳过对话框立即拦截,`0 < N ≤ 86400` = 等待 N 秒超时后拦截;非法值告警并回退 `120`)与 `askTimeoutAction`(当前仅支持 `"deny"`,默认 `"deny"`,非法值告警并收敛回 `"deny"`)。支持单次自动化入口 `--auto-mode-ask-timeout` / `PI_AUTO_MODE_ASK_TIMEOUT` 覆盖(优先级:flag > env > config > `120`,`off`/`null`/`none` 可显式关闭超时恢复无限等待)。作用于分类器 ask、受保护路径 ask(恪守 ADR-0002 零路径明文泄漏)与 ADR-0001 配置变更检测弹窗(超时自动回滚 + 本会话 fail-closed);审计中独立记为 `userAnswer: "timed-out"` + `timeoutAction: "deny"`,避免污染人工应答 ground truth。
+针对有 UI 会话(`hasUI=true`,含无人值守 TUI 与未实现 UI 应答的 RPC 客户端)的 fail-closed 防阻塞机制(ADR-0010)。采用正交双键配置:`askTimeoutSeconds`(默认 `120` = 等待 120 秒超时后拦截,`null` = 无限等待,`0` = 跳过对话框立即拦截,`0 < N ≤ 86400` = 等待 N 秒超时后拦截;非法值告警并回退 `120`)与 `askTimeoutAction`(当前仅支持 `"deny"`,默认 `"deny"`,非法值告警并收敛回 `"deny"`)。支持单次自动化入口 `--auto-mode-ask-timeout` / `PI_AUTO_MODE_ASK_TIMEOUT` 覆盖(优先级:flag > env > config > `120`,`off`/`null`/`none` 可显式关闭超时恢复无限等待)。作用于分类器 ask、受保护路径 ask(恪守 ADR-0002 零路径明文泄漏)、兄弟扩展 ask(`siblingExtensionsPolicy: "ask"`)与 ADR-0001 配置/兄弟扩展变更检测弹窗(超时自动回滚 + 本会话 fail-closed);审计中独立记为 `userAnswer: "timed-out"` + `timeoutAction: "deny"`,避免污染人工应答 ground truth。
 
 ### fail-closed
 
