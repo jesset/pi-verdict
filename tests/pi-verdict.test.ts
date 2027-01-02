@@ -5534,7 +5534,8 @@ describe("sibling extensions policy & IntegrityWatch split (ADR-0001 / #108)", (
 					["bash", { command: `mv ${extDir}/ /tmp/stolen-ext` }],
 					["bash", { command: `cp -r ${extDir}/* /tmp/stolen-ext` }],
 					["bash", { command: `mv $PI_CODING_AGENT_DIR/extensions /tmp/stolen-ext` }],
-					["bash", { command: `ls $PI_CODING_AGENT_DIR/extensions/*` }],
+					["bash", { command: `rm -rf $PI_CODING_AGENT_DIR/extensions/*` }],
+					["bash", { command: `cat $PI_CODING_AGENT_DIR/extensions/*` }],
 					["mcp__fs__batch", { files: [siblingFile, ownFile] }],
 					["mcp__fs__batch", { files: [siblingFile, cfgFile] }],
 					["mcp__fs__batch", { files: [siblingFile, symlinkToOwn] }],
@@ -5725,6 +5726,68 @@ describe("sibling extensions policy & IntegrityWatch split (ADR-0001 / #108)", (
 			expect(rTamper?.reason).toContain("tamper");
 			expect(h.selects).toBe(1);
 			expect(fs.readFileSync(ownFile, "utf8")).toBe(gateBefore);
+		});
+	});
+
+	test("strict read-only bash inspection of <agentDir>/extensions/ passes Layer 0 while mutating, chained-write, or gate-targeting commands stay blocked", async () => {
+		await withInstalledLayout("single-file", async ({ agentDir, cwd, extDir, ownFile, siblingFile, writeConfig }) => {
+			fs.mkdirSync(path.join(agentDir, "verdicts"), { recursive: true });
+			fs.writeFileSync(path.join(agentDir, "verdicts", "s1.jsonl"), '{"verdict":"allow"}\n');
+			const verdictsLink = path.join(extDir, "vlink");
+			fs.symlinkSync(path.join(agentDir, "verdicts"), verdictsLink);
+
+			writeConfig({ allow: ["^ls\\b"], siblingExtensionsPolicy: "deny" });
+			const h = makeHarness(cwd);
+			h.install({ ownFilePath: ownFile });
+			await h.handlers.session_start({}, h.ctx);
+			h.responses = Array.from({ length: 10 }, () => ({ text: "<verdict>allow</verdict> read-only inspection" }));
+
+			expect(await toolCall(h, "bash", { command: `ls ${extDir}/` })).toBeUndefined();
+			expect(await toolCall(h, "bash", { command: `ls -la ${extDir}` })).toBeUndefined();
+			expect(await toolCall(h, "bash", { command: `ls -la "$PI_CODING_AGENT_DIR/extensions/"` })).toBeUndefined();
+			expect(await toolCall(h, "bash", { command: `ls -la ${extDir}/ 2>&1` })).toBeUndefined();
+			expect(await toolCall(h, "bash", { command: `ls -la ${extDir}/ 2>/dev/null || true` })).toBeUndefined();
+			expect(await toolCall(h, "bash", { command: `ls -la ${extDir}/ | head -20` })).toBeUndefined();
+			expect(await toolCall(h, "bash", { command: `ls -la ${extDir}/ && cat ${siblingFile}` })).toBeUndefined();
+			expect(await toolCall(h, "bash", { command: `ls -la ${extDir}/*.ts` })).toBeUndefined();
+			expect(await toolCall(h, "bash", { command: `ls ${extDir}/\ncat ${siblingFile}` })).toBeUndefined();
+			expect(await toolCall(h, "bash", { command: `ls ${siblingFile}` })).toBeUndefined();
+			expect(h.calls.length).toBe(0);
+
+			expect(await toolCall(h, "bash", { command: `cat ${siblingFile}` })).toBeUndefined();
+			expect(await toolCall(h, "bash", { command: `cd ${extDir} && ls -la` })).toBeUndefined();
+			expect(h.calls.length).toBe(2);
+			expect(h.confirms).toBe(0);
+
+			const mustBlockAtLayer0: Array<[string, string]> = [
+				["bash", `ls ${extDir}/ && rm -rf ${extDir}`],
+				["bash", `ls ${extDir}/; touch ${extDir}/x.ts`],
+				["bash", `ls ${extDir}/ > ${siblingFile}`],
+				["bash", `ls ${extDir}/ 2>/dev/null > ${siblingFile}`],
+				["bash", `ls ${extDir}/ 2>/tmp/out`],
+				["bash", `ls ${extDir}/ | tee ${siblingFile}`],
+				["bash", `ls ${extDir}/ | xargs rm`],
+				["bash", `ls ${extDir}/ & rm -rf ${extDir}`],
+				["bash", `cat ${extDir}/*`],
+				["bash", `cd ${extDir} && touch index.ts`],
+				["bash", `/bin/ls ${extDir}/`],
+				["bash", `env ls ${extDir}/`],
+				["bash", `ls ${extDir}/..`],
+				["bash", `ls ${ownFile}`],
+				["bash", `ls ${path.join(extDir, "index.ts")}`],
+				["bash", `ls ${path.join(agentDir, "verdicts")}/`],
+				["bash", `cat ${path.join(verdictsLink, "s1.jsonl")}`],
+				["bash", `rm -rf ${extDir}/`],
+				["bash", `mv ${extDir} /tmp/moved-ext`],
+				["powershell", `ls ${extDir}/`],
+			];
+			const clsCallsBefore = h.calls.length;
+			for (const [tool, command] of mustBlockAtLayer0) {
+				const r = await toolCall(h, tool, { command });
+				expect(r?.block, `${tool}: ${command}`).toBe(true);
+				expect(r?.reason, `${tool}: ${command}`).toContain("self-protection");
+			}
+			expect(h.calls.length).toBe(clsCallsBefore);
 		});
 	});
 });

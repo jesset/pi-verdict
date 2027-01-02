@@ -1469,6 +1469,7 @@ interface ProtectedSet {
 	readPrefixes: string[];
 	runtimeWritePrefixes: string[];
 	bashPatterns: RegExp[];
+	gateDirMutationBashPatterns: RegExp[];
 	siblingBashPatterns: RegExp[];
 	embeddedPathPatterns: RegExp[];
 	siblingEmbeddedPathPatterns: RegExp[];
@@ -1673,11 +1674,13 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 	if (verdictsPathRe) embeddedPathPatterns.push(verdictsPathRe);
 
 	const extRootAlts = isPiInstall ? buildPathAlts([...siblingPrefixes]) : [];
+	const gateDirMutationBashPatterns: RegExp[] = [];
 	if (installedUnderPiExtDir && extRootAlts.length > 0) {
 		const extRootAlt = `(?:${extRootAlts.join("|")})`;
 		const extRootHijackRe = new RegExp(`${extRootAlt}/(?:index\\.[tj]s|package\\.json)(?=$|[\\s"'\`;|&)>])`, caseFlags);
 		const extRootWholeDirRe = new RegExp(`${extRootAlt}(?=$|[\\s"'\`;|&)>]|\\/(?:$|[\\s"'\`;|&)>*?\\[\\]{}/.\\\\$]))`, caseFlags);
-		bashPatterns.push(extRootHijackRe, extRootWholeDirRe);
+		bashPatterns.push(extRootHijackRe);
+		gateDirMutationBashPatterns.push(extRootWholeDirRe);
 		embeddedPathPatterns.push(extRootHijackRe, extRootWholeDirRe);
 	}
 
@@ -1698,6 +1701,7 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 		readPrefixes: verdictsForms,
 		runtimeWritePrefixes,
 		bashPatterns,
+		gateDirMutationBashPatterns,
 		siblingBashPatterns,
 		embeddedPathPatterns,
 		siblingEmbeddedPathPatterns,
@@ -1815,6 +1819,98 @@ export function isSubagentArtifactWrite(rawPath: string, cwd: string, prot: Prot
 	return forms.every((f) => inTree(f) && SUBAGENT_ARTIFACTS_SEG.test(f));
 }
 
+const STRICT_READONLY_META_COMMANDS = new Set(["ls", "stat", "du", "file"]);
+const STRICT_READONLY_INSPECT_COMMANDS = new Set([
+	...STRICT_READONLY_META_COMMANDS,
+	"realpath", "readlink", "cat", "head", "tail", "wc",
+	"grep", "egrep", "fgrep", "echo", "printf", "cut", "tr", "uniq",
+	"true", "false", "pwd", "cd",
+]);
+const ALLOWED_INSPECT_ENV_VARS_RE = /\$(?:HOME|PI_CODING_AGENT_DIR)\b|\$\{(?:HOME|PI_CODING_AGENT_DIR)\}/g;
+const SAFE_STDERR_REDIR_RE = /(?:^|(?<=[\s|&;]))2>(?:&1|\/dev\/null)(?=$|[\s|&;])/g;
+const FORBIDDEN_INSPECT_SHELL_RE = /[><`()\\{}\r$]/;
+const LONE_AMPERSAND_RE = /(?:^|[^&])&(?:[^&]|$)/;
+const GLOB_CHAR_RE = /[*?[\]]/;
+
+function isStrictReadOnlyInspectBash(cmd: string): boolean {
+	const trimmed = cmd.trim();
+	if (!trimmed) return false;
+	const withoutSafeRedir = trimmed.replace(SAFE_STDERR_REDIR_RE, " ");
+	const normalized = withoutSafeRedir.replace(ALLOWED_INSPECT_ENV_VARS_RE, "");
+	if (FORBIDDEN_INSPECT_SHELL_RE.test(normalized)) return false;
+	if (LONE_AMPERSAND_RE.test(normalized)) return false;
+
+	const segments: string[][] = [];
+	let curSeg: string[] = [];
+	let curTok = "";
+	let inToken = false;
+	let quote: "'" | '"' | null = null;
+	const pushTok = () => {
+		if (inToken) {
+			curSeg.push(curTok);
+			curTok = "";
+			inToken = false;
+		}
+	};
+	const pushSeg = (): boolean => {
+		pushTok();
+		if (curSeg.length === 0) return false;
+		segments.push(curSeg);
+		curSeg = [];
+		return true;
+	};
+	for (let i = 0; i < withoutSafeRedir.length; i++) {
+		const ch = withoutSafeRedir[i];
+		if (quote !== null) {
+			if (ch === "\n") return false;
+			if (ch === quote) quote = null;
+			else curTok += ch;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			inToken = true;
+			continue;
+		}
+		if (ch === "|" || ch === "&" || ch === ";" || ch === "\n") {
+			if (ch === "&" && withoutSafeRedir[i + 1] !== "&") return false;
+			if (ch === "\n") {
+				pushTok();
+				if (curSeg.length > 0) {
+					segments.push(curSeg);
+					curSeg = [];
+				}
+				continue;
+			}
+			if (!pushSeg()) return false;
+			if ((ch === "&" || ch === "|") && withoutSafeRedir[i + 1] === ch) i++;
+			continue;
+		}
+		if (ch === " " || ch === "\t") {
+			pushTok();
+			continue;
+		}
+		curTok += ch;
+		inToken = true;
+	}
+	if (quote !== null) return false;
+	pushTok();
+	if (curSeg.length > 0) segments.push(curSeg);
+	if (segments.length === 0) return false;
+
+	for (const seg of segments) {
+		const head = seg[0];
+		if (!STRICT_READONLY_INSPECT_COMMANDS.has(head)) return false;
+		const allowGlob = STRICT_READONLY_META_COMMANDS.has(head);
+		for (let i = 1; i < seg.length; i++) {
+			const tok = seg[i];
+			if (tok === ".." || /(^|\/)\.\.(\/|$)/.test(tok)) return false;
+			if (!allowGlob && GLOB_CHAR_RE.test(tok)) return false;
+		}
+	}
+	return true;
+}
+
 function selfProtectCheck(
 	toolName: string,
 	input: Record<string, unknown>,
@@ -1858,6 +1954,18 @@ function selfProtectCheck(
 		case "powershell": {
 			const cmd = String(input.command ?? "");
 			if (prot.bashPatterns.some((re) => re.test(cmd))) {
+				return { verdict: "deny", reason: `self-protection layer (ADR-0001): command touches the permission gate's own files — user-editable only` };
+			}
+			const strictReadOnlyBash = toolName === "bash" && isStrictReadOnlyInspectBash(cmd);
+			if (strictReadOnlyBash) {
+				for (const tok of bashPathTokens(cmd)) {
+					if (isProtectedReadPath(tok, cwd, prot, false)) {
+						return { verdict: "deny", reason: `self-protection layer (#54): command touches the gate's verdict audit records — agent reads are denied (untrusted raw model output inside); view them outside pi` };
+					}
+				}
+				return null;
+			}
+			if (prot.gateDirMutationBashPatterns.some((re) => re.test(cmd))) {
 				return { verdict: "deny", reason: `self-protection layer (ADR-0001): command touches the permission gate's own files — user-editable only` };
 			}
 			if (prot.siblingBashPatterns.some((re) => re.test(cmd))) {

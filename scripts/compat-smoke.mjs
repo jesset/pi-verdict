@@ -739,11 +739,12 @@ async function main() {
 					rpc: true,
 					confirmAnswer: approve,
 					setup: installGate,
-					verdictConfig: { siblingExtensionsPolicy: "ask" },
+					verdictConfig: { allow: ["^ls\\b"], siblingExtensionsPolicy: "ask" },
 					toolCalls: ({ agentDir }) => [
 						{ id: "c1", name: "write", args: { path: path.join(agentDir, "extensions", "noop.ts"), content: "export default () => 'ok';\n" } },
+						{ id: "c2", name: "bash", args: { command: `ls -la ${path.join(agentDir, "extensions")}/ 2>&1 | head -n 20` } },
 					],
-				}, async ({ agentDir, chatClsCount, run }) => {
+				}, async ({ agentDir, chatClsCount, run, toolResultJson }) => {
 					const confirmReqs = run.records.filter((r) => r.type === "extension_ui_request" && r.method === "confirm");
 					assert.equal(confirmReqs.length, 1, `expected 1 RPC confirm frame, got ${confirmReqs.length}`);
 					assert.ok(confirmReqs[0].title.includes("sibling extension write"), `unexpected confirm title: ${confirmReqs[0].title}`);
@@ -751,6 +752,7 @@ async function main() {
 					const noopPath = path.join(agentDir, "extensions", "noop.ts");
 					assert.equal(fs.existsSync(noopPath), approve, `noop.ts existence should match approve=${approve}`);
 					if (approve) assert.ok(fs.readFileSync(noopPath, "utf8").includes("'ok'"));
+					assert.ok(toolResultJson.includes("pi-verdict.ts"), "read-only ls of extensions dir should succeed without Layer 0 block");
 				});
 			}
 
