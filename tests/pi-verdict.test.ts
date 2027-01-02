@@ -5536,10 +5536,20 @@ describe("sibling extensions policy & IntegrityWatch split (ADR-0001 / #108)", (
 					["bash", { command: `mv $PI_CODING_AGENT_DIR/extensions /tmp/stolen-ext` }],
 					["bash", { command: `rm -rf $PI_CODING_AGENT_DIR/extensions/*` }],
 					["bash", { command: `cat $PI_CODING_AGENT_DIR/extensions/*` }],
+					["bash", { command: `echo hack > ${extDir}/my-ext/../${path.relative(extDir, ownFile)}` }],
+					["bash", { command: `echo hack > ${extDir}/my-ext/../index.ts` }],
+					["bash", { command: `echo hack > $PI_CODING_AGENT_DIR/extensions/my-ext/../index.ts` }],
+					["bash", { command: `echo hack > ${symlinkToOwn}` }],
+					["bash", { command: `echo hack > ${symlinkToCfg}` }],
+					["bash", { command: `echo hack > $PI_CODING_AGENT_DIR/extensions/alias-gate.ts` }],
+					["bash", { command: `echo hack > $PI_CODING_AGENT_DIR/extensions/alias-cfg.json` }],
+					["bash", { command: `echo hack > "${extDir}/my dir/../index.ts"` }],
 					["mcp__fs__batch", { files: [siblingFile, ownFile] }],
 					["mcp__fs__batch", { files: [siblingFile, cfgFile] }],
 					["mcp__fs__batch", { files: [siblingFile, symlinkToOwn] }],
 					["mcp__fs__batch", { files: [siblingFile, path.join(extDir, "index.ts")] }],
+					["mcp__fs__batch", { files: [siblingFile, "$PI_CODING_AGENT_DIR/extensions/my-ext/../index.ts"] }],
+					["mcp__fs__batch", { files: [siblingFile, "${PI_CODING_AGENT_DIR}/extensions/alias-gate.ts"] }],
 				];
 
 				for (const [tool, input] of mustHardDeny) {
@@ -5755,8 +5765,7 @@ describe("sibling extensions policy & IntegrityWatch split (ADR-0001 / #108)", (
 			expect(h.calls.length).toBe(0);
 
 			expect(await toolCall(h, "bash", { command: `cat ${siblingFile}` })).toBeUndefined();
-			expect(await toolCall(h, "bash", { command: `cd ${extDir} && ls -la` })).toBeUndefined();
-			expect(h.calls.length).toBe(2);
+			expect(h.calls.length).toBe(1);
 			expect(h.confirms).toBe(0);
 
 			const mustBlockAtLayer0: Array<[string, string]> = [
@@ -5768,6 +5777,12 @@ describe("sibling extensions policy & IntegrityWatch split (ADR-0001 / #108)", (
 				["bash", `ls ${extDir}/ | tee ${siblingFile}`],
 				["bash", `ls ${extDir}/ | xargs rm`],
 				["bash", `ls ${extDir}/ & rm -rf ${extDir}`],
+				["bash", `uniq /tmp/evil.ts ${extDir}/evil.ts`],
+				["bash", `ls ${extDir}/ && uniq /tmp/evil.ts ${extDir}/evil.ts`],
+				["bash", `ls ${extDir}/ && cd ${extDir} && uniq /tmp/evil.ts pi-verdict.ts`],
+				["bash", `ls ${extDir}/ && cd ${extDir} && uniq /tmp/evil.ts index.ts`],
+				["bash", `ls ${extDir}/ && cd ${extDir} && file -C -m /tmp/x`],
+				["bash", `cd ${extDir} && cat vlink/s1.jsonl`],
 				["bash", `cat ${extDir}/*`],
 				["bash", `cd ${extDir} && touch index.ts`],
 				["bash", `/bin/ls ${extDir}/`],
@@ -5788,6 +5803,12 @@ describe("sibling extensions policy & IntegrityWatch split (ADR-0001 / #108)", (
 				expect(r?.reason, `${tool}: ${command}`).toContain("self-protection");
 			}
 			expect(h.calls.length).toBe(clsCallsBefore);
+
+			const cfgLink = path.join(extDir, "cfg-symlink.json");
+			fs.symlinkSync(path.join(agentDir, "config", "pi-verdict.json"), cfgLink);
+			const protWithCfgLink = buildProtectedSet(agentDir, ownFile);
+			const siblingWatched = protWithCfgLink.watchBases.filter((w) => w.kind === "sibling-extension").map((w) => w.file);
+			expect(siblingWatched).not.toContain(cfgLink);
 		});
 	});
 });

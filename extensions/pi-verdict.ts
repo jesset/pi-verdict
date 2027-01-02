@@ -460,12 +460,14 @@ function baseForms(p: string): string[] {
  */
 function rebuiltForms(abs: string): string[] {
 	const out = new Set<string>([abs]);
+	const seenLinks = new Set<string>();
 	let dir = abs;
-	const tail: string[] = [];
+	let tail: string[] = [];
+	const joinTail = (base: string): string => (tail.length > 0 ? path.join(base, tail.join(path.sep)) : base);
 	for (;;) {
 		try {
 			const real = fs.realpathSync(dir);
-			out.add(path.join(real, ...tail));
+			out.add(joinTail(real));
 			return [...out];
 		} catch {
 			/* unresolved below */
@@ -474,18 +476,43 @@ function rebuiltForms(abs: string): string[] {
 		// symlink: realpath fails on its nonexistent target, so resolve the link by
 		// hand and let the target form join the set (audit run-1: a dangling
 		// k→target kept only the lexical form, and a write through it rule-allowed
-		// straight into the target tree). The out-set doubles as the cycle guard:
-		// a link already visited falls through to the ascent instead of looping.
+		// straight into the target tree). seenLinks guards cycles even when tail is non-empty.
 		let link: string | null = null;
+		let exists = false;
 		try {
-			if (fs.lstatSync(dir).isSymbolicLink()) link = path.resolve(path.dirname(dir), fs.readlinkSync(dir));
+			const st = fs.lstatSync(dir);
+			exists = true;
+			if (st.isSymbolicLink()) link = path.resolve(path.dirname(dir), fs.readlinkSync(dir));
 		} catch {
 			link = null;
 		}
-		if (link !== null && !out.has(link)) {
-			out.add(path.join(link, ...tail));
+		if (link !== null && !seenLinks.has(link)) {
+			seenLinks.add(link);
+			out.add(joinTail(link));
 			dir = link;
 			continue;
+		}
+		if (!exists) {
+			const root = path.parse(dir).root;
+			const segs = dir.slice(root.length).split(path.sep).filter(Boolean);
+			if (segs.length > 8) {
+				let lo = 0;
+				let hi = segs.length - 1;
+				while (lo < hi) {
+					const mid = Math.ceil((lo + hi) / 2);
+					const cand = path.join(root, segs.slice(0, mid).join(path.sep));
+					let ok = false;
+					try {
+						fs.lstatSync(cand);
+						ok = true;
+					} catch {}
+					if (ok) lo = mid;
+					else hi = mid - 1;
+				}
+				tail = segs.slice(lo).concat(tail);
+				dir = lo === 0 ? root : path.join(root, segs.slice(0, lo).join(path.sep));
+				continue;
+			}
 		}
 		const parent = path.dirname(dir);
 		if (parent === dir) return [...out];
@@ -1463,6 +1490,7 @@ function hitDenyPaths(toolName: string, input: Record<string, unknown>, cwd: str
 // ============================================================================
 
 interface ProtectedSet {
+	agentDir: string;
 	exact: string[];
 	prefixes: string[];
 	siblingPrefixes: string[];
@@ -1511,7 +1539,27 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 	const prefixes = new Set<string>();
 	const siblingPrefixes = new Set<string>();
 	const configPath = path.join(agentDir, "config", "pi-verdict.json");
-	const watchBases: Array<{ file: string; kind: WatchKind }> = [{ file: configPath, kind: "config" }];
+	const watchBases: Array<{ file: string; kind: WatchKind }> = [];
+	const watchIndexByCanonical = new Map<string, number>();
+	const registerWatched = (file: string, kind: WatchKind): void => {
+		const canonicalKeys = rebuiltForms(file).map(fold);
+		let existingIdx: number | undefined;
+		for (const key of canonicalKeys) {
+			existingIdx = watchIndexByCanonical.get(key);
+			if (existingIdx !== undefined) break;
+		}
+		if (existingIdx !== undefined) {
+			if (WATCH_KIND_PRIORITY[kind] > WATCH_KIND_PRIORITY[watchBases[existingIdx].kind]) {
+				watchBases[existingIdx] = { file: watchBases[existingIdx].file, kind };
+			}
+			for (const key of canonicalKeys) watchIndexByCanonical.set(key, existingIdx);
+			return;
+		}
+		const idx = watchBases.length;
+		watchBases.push({ file, kind });
+		for (const key of canonicalKeys) watchIndexByCanonical.set(key, idx);
+	};
+	registerWatched(configPath, "config");
 	for (const f of baseForms(configPath)) exact.add(f);
 
 	const listPackageFiles = (root: string): string[] => {
@@ -1549,25 +1597,6 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 	let isPiInstall = false;
 	let installedUnderPiExtDir = false;
 	if (ownFile) {
-		const watchIndexByCanonical = new Map<string, number>();
-		const registerWatched = (file: string, kind: WatchKind): void => {
-			const canonicalKeys = rebuiltForms(file).map(fold);
-			let existingIdx: number | undefined;
-			for (const key of canonicalKeys) {
-				existingIdx = watchIndexByCanonical.get(key);
-				if (existingIdx !== undefined) break;
-			}
-			if (existingIdx !== undefined) {
-				if (WATCH_KIND_PRIORITY[kind] > WATCH_KIND_PRIORITY[watchBases[existingIdx].kind]) {
-					watchBases[existingIdx] = { file: watchBases[existingIdx].file, kind };
-				}
-				for (const key of canonicalKeys) watchIndexByCanonical.set(key, existingIdx);
-				return;
-			}
-			const idx = watchBases.length;
-			watchBases.push({ file, kind });
-			for (const key of canonicalKeys) watchIndexByCanonical.set(key, idx);
-		};
 		registerWatched(ownFile, "gate-extension");
 
 		let pkgRoot: string | null = null;
@@ -1695,6 +1724,7 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 	const runtimeWritePrefixes = rebuiltForms(path.join(agentDir, "sessions"));
 
 	return {
+		agentDir,
 		exact: [...exact],
 		prefixes: [...prefixes],
 		siblingPrefixes: [...siblingPrefixes],
@@ -1785,17 +1815,23 @@ function mergeTargetKind(
 }
 
 function classifyProtectedString(v: string, cwd: string, prot: ProtectedSet): SelfProtectTargetKind | null {
-	if (isProtectedReadPath(v, cwd, prot, true)) return "gate";
-	let hit = classifyProtectedWritePath(v, cwd, prot);
+	const expanded = expandSelfProtectEnvVars(v, prot);
+	if (isProtectedReadPath(expanded, cwd, prot, true)) return "gate";
+	let hit = classifyProtectedWritePath(expanded, cwd, prot);
 	if (hit === "gate") return "gate";
+	if (expanded !== v) {
+		if (isProtectedReadPath(v, cwd, prot, true)) return "gate";
+		hit = mergeTargetKind(hit, classifyProtectedWritePath(v, cwd, prot));
+		if (hit === "gate") return "gate";
+	}
 	if (prot.embeddedPathPatterns.some((re) => re.test(v))) return "gate";
 	if (prot.siblingEmbeddedPathPatterns.some((re) => re.test(v))) hit = mergeTargetKind(hit, "sibling-extension");
-	for (const m of v.matchAll(EMBEDDED_FILE_URI_RE)) {
+	for (const m of expanded.matchAll(EMBEDDED_FILE_URI_RE)) {
 		if (isProtectedReadPath(m[0], cwd, prot, false)) return "gate";
 		hit = mergeTargetKind(hit, classifyProtectedWritePath(m[0], cwd, prot));
 		if (hit === "gate") return "gate";
 	}
-	for (const tok of bashPathTokens(v)) {
+	for (const tok of bashPathTokens(expanded)) {
 		if (isProtectedReadPath(tok, cwd, prot, false)) return "gate";
 		hit = mergeTargetKind(hit, classifyProtectedWritePath(tok, cwd, prot));
 		if (hit === "gate") return "gate";
@@ -1819,18 +1855,27 @@ export function isSubagentArtifactWrite(rawPath: string, cwd: string, prot: Prot
 	return forms.every((f) => inTree(f) && SUBAGENT_ARTIFACTS_SEG.test(f));
 }
 
-const STRICT_READONLY_META_COMMANDS = new Set(["ls", "stat", "du", "file"]);
+const STRICT_READONLY_META_COMMANDS = new Set(["ls", "stat", "du"]);
 const STRICT_READONLY_INSPECT_COMMANDS = new Set([
 	...STRICT_READONLY_META_COMMANDS,
 	"realpath", "readlink", "cat", "head", "tail", "wc",
-	"grep", "egrep", "fgrep", "echo", "printf", "cut", "tr", "uniq",
-	"true", "false", "pwd", "cd",
+	"grep", "egrep", "fgrep", "echo", "printf", "cut", "tr",
+	"true", "false", "pwd",
 ]);
 const ALLOWED_INSPECT_ENV_VARS_RE = /\$(?:HOME|PI_CODING_AGENT_DIR)\b|\$\{(?:HOME|PI_CODING_AGENT_DIR)\}/g;
+const AGENT_DIR_ENV_VAR_RE = /\$PI_CODING_AGENT_DIR\b|\$\{PI_CODING_AGENT_DIR\}/g;
+const HOME_ENV_VAR_RE = /\$HOME\b|\$\{HOME\}/g;
+const QUOTED_SHELL_STR_RE = /"([^"\n]+)"|'([^'\n]+)'/g;
 const SAFE_STDERR_REDIR_RE = /(?:^|(?<=[\s|&;]))2>(?:&1|\/dev\/null)(?=$|[\s|&;])/g;
 const FORBIDDEN_INSPECT_SHELL_RE = /[><`()\\{}\r$]/;
 const LONE_AMPERSAND_RE = /(?:^|[^&])&(?:[^&]|$)/;
 const GLOB_CHAR_RE = /[*?[\]]/;
+
+function expandSelfProtectEnvVars(text: string, prot: ProtectedSet): string {
+	if (!text.includes("$")) return text;
+	const withAgent = prot.agentDir ? text.replace(AGENT_DIR_ENV_VAR_RE, () => prot.agentDir) : text;
+	return withAgent.replace(HOME_ENV_VAR_RE, () => os.homedir());
+}
 
 function isStrictReadOnlyInspectBash(cmd: string): boolean {
 	const trimmed = cmd.trim();
@@ -1956,19 +2001,35 @@ function selfProtectCheck(
 			if (prot.bashPatterns.some((re) => re.test(cmd))) {
 				return { verdict: "deny", reason: `self-protection layer (ADR-0001): command touches the permission gate's own files — user-editable only` };
 			}
-			const strictReadOnlyBash = toolName === "bash" && isStrictReadOnlyInspectBash(cmd);
-			if (strictReadOnlyBash) {
-				for (const tok of bashPathTokens(cmd)) {
-					if (isProtectedReadPath(tok, cwd, prot, false)) {
-						return { verdict: "deny", reason: `self-protection layer (#54): command touches the gate's verdict audit records — agent reads are denied (untrusted raw model output inside); view them outside pi` };
-					}
+			const expandedCmd = expandSelfProtectEnvVars(cmd, prot);
+			const cmdTokens = new Set(bashPathTokens(expandedCmd));
+			for (const m of expandedCmd.matchAll(EMBEDDED_FILE_URI_RE)) cmdTokens.add(m[0]);
+			for (const m of expandedCmd.matchAll(QUOTED_SHELL_STR_RE)) {
+				const inner = m[1] ?? m[2];
+				if (inner && (inner.includes("/") || inner.includes("\\") || inner.startsWith("~"))) {
+					cmdTokens.add(inner);
 				}
+			}
+			for (const tok of cmdTokens) {
+				if (isProtectedReadPath(tok, cwd, prot, false)) {
+					return { verdict: "deny", reason: `self-protection layer (#54): command touches the gate's verdict audit records — agent reads are denied (untrusted raw model output inside); view them outside pi` };
+				}
+			}
+			if (toolName === "bash" && isStrictReadOnlyInspectBash(cmd)) {
 				return null;
 			}
 			if (prot.gateDirMutationBashPatterns.some((re) => re.test(cmd))) {
 				return { verdict: "deny", reason: `self-protection layer (ADR-0001): command touches the permission gate's own files — user-editable only` };
 			}
-			if (prot.siblingBashPatterns.some((re) => re.test(cmd))) {
+			let siblingHit = prot.siblingBashPatterns.some((re) => re.test(cmd));
+			for (const tok of cmdTokens) {
+				const kind = classifyProtectedWritePath(tok, cwd, prot);
+				if (kind === "gate") {
+					return { verdict: "deny", reason: `self-protection layer (ADR-0001): command touches the permission gate's own files — user-editable only` };
+				}
+				if (kind === "sibling-extension") siblingHit = true;
+			}
+			if (siblingHit) {
 				if (siblingPolicy === "ask") {
 					return {
 						verdict: "ask",
