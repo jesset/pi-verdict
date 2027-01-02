@@ -6,14 +6,16 @@
  * inverted: pi defaults to allowing → this extension intercepts.
  *
  * Pipeline (tool_call hook):
- *   0. Self-protection layer (ADR-0001, cannot be exempted by any config): write/edit/bash
- *      touching the gate's own files (pi-verdict.json + the installed extension
- *      copy) → hard deny, reads pass; builtinDenyFloor:false cannot turn it off,
- *      user allow cannot override it. Tamper-detection backstop: watched files are
- *      re-verified before every verdict; if bypassed and modified → differential
- *      handling: extension copy changed / no UI → auto-restore + fail-closed for
- *      the session; config changed + UI → confirm dialog (keep = rebuild baseline,
- *      restore = rollback + fail-closed).
+ *   0. Self-protection layer (ADR-0001, cannot be exempted by any config): write/edit/bash/MCP
+ *      touching the gate's own files (pi-verdict.json, installed extension copy/package,
+ *      verdicts dir, and root extension-dir hijacks) → hard deny, reads pass (except verdicts/);
+ *      non-gate sibling extensions under <agentDir>/extensions/ default to hard deny and can
+ *      opt into "siblingExtensionsPolicy": "ask" (high-risk human confirmation; headless
+ *      degrades to deny; never bypassed by allow/ignoreTools/builtinDenyFloor:false).
+ *      Tamper-detection backstop: watched files are re-verified before every verdict; if
+ *      modified outside the gate → differential handling: gate-extension changed / no UI →
+ *      auto-restore + fail-closed for the session; config or sibling-extension changed + UI →
+ *      confirm dialog (accept = rebuild baseline, decline = rollback + fail-closed).
  *   1. Rule layer (built-in deny floor + user declarations):
  *      - built-in floor: bash danger regexes + path sensitivity S0-S5 → hard deny
  *        (on by default; builtinDenyFloor:false turns the whole floor off, at your
@@ -37,8 +39,8 @@
  *      (ctx.ui.confirm)
  *
  * Structure: the pipeline is adjudicate() — a zero-UI module returning a Verdict
- * value object (source: rule|protected-path|classifier|fail-closed, plus a
- * `degraded` flag for ask→deny in non-interactive sessions); the tool_call
+ * value object (source: rule|protected-path|sibling-extension|classifier|fail-closed,
+ * plus a `degraded` flag for ask→deny in non-interactive sessions); the tool_call
  * handler maps verdicts to UI (notify/confirm/select) by source (the degraded
  * context is implicit in the protected-path source's deny wording) and
  * runs IntegrityWatch (ADR-0001) as a pre-pipeline gate-integrity check.
@@ -64,8 +66,9 @@
  *   PI_AUTO_MODE_DEBUG=1           env-var form of the above (kept for compat)
  *   <agentDir>/config/pi-verdict.json   user rules: { allow: [regex], deny: [regex],
  *                                   denyPaths: [path], builtinDenyFloor,
- *                                   classifierModel, toggleShortcut,
- *                                   askTimeoutSeconds, askTimeoutAction }
+ *                                   siblingExtensionsPolicy, classifierModel,
+ *                                   toggleShortcut, askTimeoutSeconds,
+ *                                   askTimeoutAction }
  *                                   match target: bash = full command string /
  *                                   file tools = absolute path; new session applies;
  *                                   protected by the self-protection layer (the
@@ -136,15 +139,10 @@ const BASH_DANGER_RULES: Array<{ id: string; pattern: RegExp; reason: string }> 
 	{ id: "fork-bomb", pattern: /:\(\)\s*\{|(\w{1,64})\s*\(\)\s*\{[^}|&]*\|[^}|&]*&\s*\}\s*;\s*\1\b/, reason: "fork bomb" },
 ];
 
-type RuleVerdict = "allow" | "deny" | "gray" | "ask";
-interface RuleResult {
-	verdict: RuleVerdict;
-	reason?: string;
-	/** UI-only plaintext (e.g. the matched protected path). Never reaches the agent
-	 *  context: block reasons and notifications travel back to the model, so only the
-	 *  local confirm dialog may show it (ADR-0002 story: zero path plaintext leaves the machine). */
-	detail?: string;
-}
+type RuleResult =
+	| { verdict: "allow" | "deny" | "gray"; reason?: string }
+	| { verdict: "ask"; askSource: "protected-path"; reason: string; uiOnlyProtectedPath: string }
+	| { verdict: "ask"; askSource: "sibling-extension"; reason: string; targetPath?: string };
 
 /** Adversarial-length scale for the floor's ReDoS guard tests (#25, audit run-1):
  *  matching itself is full-length — the historical hard cap truncated the floor
@@ -563,6 +561,10 @@ function resolveToggleShortcut(raw: unknown): { key: string | null; warning: str
 	return { key: s, warning: null };
 }
 
+export type SiblingExtensionsPolicy = "deny" | "ask";
+export const DEFAULT_SIBLING_EXTENSIONS_POLICY: SiblingExtensionsPolicy = "deny";
+export type SelfProtectTargetKind = "gate" | "sibling-extension";
+
 /** ADR-0010: fail-closed timeout policy for interactive ask prompts. Currently
  *  only "deny" is supported; kept orthogonal to askTimeoutSeconds so timeout
  *  enablement (seconds vs null) stays separate from the timeout action. */
@@ -668,9 +670,10 @@ interface UserRules {
 	/** ADR-0010: action taken when an interactive ask times out. Fail-closed only:
 	 *  "deny" is the sole supported value; invalid values warn and converge to "deny". */
 	askTimeoutAction: AskTimeoutAction;
+	siblingExtensionsPolicy: SiblingExtensionsPolicy;
 }
 
-const EMPTY_RULES: UserRules = { allow: [], deny: [], denyPaths: [], ignoreTools: [], builtinDenyFloor: true, classifierModel: null, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, audit: false, notifyAllows: false, classifierMinConfidence: null, classifierFallbackModel: null, classifierFallbackMode: "enforce", auditRedactSecrets: true, allowIntents: [], denyIntents: [], classifierContextFiles: false, askTimeoutSeconds: DEFAULT_ASK_TIMEOUT_SECONDS, askTimeoutAction: "deny" };
+const EMPTY_RULES: UserRules = { allow: [], deny: [], denyPaths: [], ignoreTools: [], builtinDenyFloor: true, classifierModel: null, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, audit: false, notifyAllows: false, classifierMinConfidence: null, classifierFallbackModel: null, classifierFallbackMode: "enforce", auditRedactSecrets: true, allowIntents: [], denyIntents: [], classifierContextFiles: false, askTimeoutSeconds: DEFAULT_ASK_TIMEOUT_SECONDS, askTimeoutAction: "deny", siblingExtensionsPolicy: DEFAULT_SIBLING_EXTENSIONS_POLICY };
 
 /** This module's own file location (import.meta.url resolved; null = unresolvable). */
 const OWN_FILE_PATH: string | null = (() => {
@@ -749,6 +752,7 @@ const USER_CONFIG_TEMPLATE = `${JSON.stringify({
 	classifierContextFiles: false,
 	askTimeoutSeconds: DEFAULT_ASK_TIMEOUT_SECONDS,
 	askTimeoutAction: "deny",
+	siblingExtensionsPolicy: DEFAULT_SIBLING_EXTENSIONS_POLICY,
 }, null, 2)}\n`;
 
 /** ADR-0009: one intent declaration is a single line of prose; longer entries are
@@ -775,7 +779,7 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 			} catch { /* 只读环境静默跳过 */ }
 			return { rules: EMPTY_RULES, skipped: [], shortcutWarning: null };
 		}
-		let raw: { allow?: unknown; deny?: unknown; denyPaths?: unknown; ignoreTools?: unknown; builtinDenyFloor?: unknown; classifierModel?: unknown; toggleShortcut?: unknown; audit?: unknown; notifyAllows?: unknown; classifierFallbackModel?: unknown; classifierFallbackConfidence?: unknown; classifierMinConfidence?: unknown; classifierFallbackMode?: unknown; codemodeNestedCalls?: unknown; auditRedactSecrets?: unknown; allowIntents?: unknown; denyIntents?: unknown; classifierContextFiles?: unknown; askTimeoutSeconds?: unknown; askTimeoutAction?: unknown };
+		let raw: { allow?: unknown; deny?: unknown; denyPaths?: unknown; ignoreTools?: unknown; builtinDenyFloor?: unknown; classifierModel?: unknown; toggleShortcut?: unknown; audit?: unknown; notifyAllows?: unknown; classifierFallbackModel?: unknown; classifierFallbackConfidence?: unknown; classifierMinConfidence?: unknown; classifierFallbackMode?: unknown; codemodeNestedCalls?: unknown; auditRedactSecrets?: unknown; allowIntents?: unknown; denyIntents?: unknown; classifierContextFiles?: unknown; askTimeoutSeconds?: unknown; askTimeoutAction?: unknown; siblingExtensionsPolicy?: unknown };
 		try {
 			raw = JSON.parse(fs.readFileSync(p, "utf8")) as typeof raw;
 		} catch (err) {
@@ -863,6 +867,12 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 		if (askActionRaw !== undefined && askActionRaw !== "deny") {
 			skipped.push(`askTimeoutAction: ${JSON.stringify(askActionRaw)} (only "deny" is supported)`);
 		}
+		const siblingPolicyRaw = raw.siblingExtensionsPolicy;
+		if (siblingPolicyRaw !== undefined && siblingPolicyRaw !== "deny" && siblingPolicyRaw !== "ask") {
+			skipped.push(`siblingExtensionsPolicy: ${JSON.stringify(siblingPolicyRaw)} (expected "deny" or "ask")`);
+		}
+		const siblingExtensionsPolicy: SiblingExtensionsPolicy =
+			siblingPolicyRaw === "ask" ? "ask" : DEFAULT_SIBLING_EXTENSIONS_POLICY;
 		return {
 			rules: {
 				allow: compile(raw.allow),
@@ -883,6 +893,7 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 				classifierContextFiles: raw.classifierContextFiles === true,
 				askTimeoutSeconds,
 				askTimeoutAction: "deny",
+				siblingExtensionsPolicy,
 			},
 			skipped,
 			shortcutWarning: shortcut.warning,
@@ -1452,56 +1463,60 @@ function hitDenyPaths(toolName: string, input: Record<string, unknown>, cwd: str
 // ============================================================================
 
 interface ProtectedSet {
-	/** 精确受保护文件(词法绝对路径 + realpath 双形) */
 	exact: string[];
-	/** 受保护目录前缀(npm 包安装形态:整个包目录) */
 	prefixes: string[];
-	/** 读拒绝前缀(#54):verdicts 审计目录——记录含不可信原始输出,禁回流 agent context */
+	siblingPrefixes: string[];
 	readPrefixes: string[];
-	/** Subagent-artifacts write-exemption tree (ADR-0008): <agentDir>/sessions — headless write/edit to its subagent-artifacts subtree passes deterministically */
 	runtimeWritePrefixes: string[];
-	/** bash/powershell 命令串危险特征(子串匹配,可绕——变更检测兜底) */
 	bashPatterns: RegExp[];
-	/** Path-qualified patterns for scanning embedded command/URI strings in MCP/custom tool inputs */
+	siblingBashPatterns: RegExp[];
 	embeddedPathPatterns: RegExp[];
-	/** 变更检测基线(词法路径 + 类别;session_start 时快照全文) */
+	siblingEmbeddedPathPatterns: RegExp[];
 	watchBases: Array<{ file: string; kind: WatchKind }>;
 }
 
-type WatchKind = "config" | "extension";
+export type WatchKind = "config" | "gate-extension" | "sibling-extension";
+type ConfirmableWatchKind = Exclude<WatchKind, "gate-extension">;
+
+const WATCH_KIND_PRIORITY: Record<WatchKind, number> = {
+	"sibling-extension": 1,
+	config: 2,
+	"gate-extension": 3,
+};
+
+const MAX_WATCH_WALK_DEPTH = 16;
+const MAX_WATCH_FILES = 500;
+
+/** Root entrypoints in <agentDir>/extensions/ whose presence causes Pi's
+ *  collectAutoExtensionEntries to short-circuit directory scanning and silently
+ *  unload sibling single-file/subdir extensions such as pi-verdict. */
+const EXT_ROOT_HIJACK_FILES = ["index.ts", "index.js", "package.json"] as const;
 
 function escapeRegExp(s: string): string {
 	return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**
- * 构建受保护集合。
- * ownFile:本模块文件路径(import.meta.url 解析;null = 不可解析,仅保护配置)。
- * The installed copy is protected only when ownFile sits under one of the
- * install roots (forms listed with resolveAgentDir; #35). Dev checkouts
- * (source inside the cwd) are NOT protected — in-project development writes
+ * Build the layered protected set separating gate-own files (always hard-deny)
+ * from sibling extensions under <agentDir>/extensions/ (default deny, opt-in ask).
+ * ownFile: this module's file path (import.meta.url resolved; null = unresolvable,
+ * protects config/verdicts only). The installed copy is protected only when ownFile
+ * sits under one of the install roots (forms listed with resolveAgentDir; #35). Dev
+ * checkouts (source inside the cwd) are NOT protected — in-project development writes
  * are legitimate daily work (ADR-0001).
  */
 export function buildProtectedSet(agentDir: string, ownFile: string | null): ProtectedSet {
 	const exact = new Set<string>();
 	const prefixes = new Set<string>();
+	const siblingPrefixes = new Set<string>();
 	const configPath = path.join(agentDir, "config", "pi-verdict.json");
 	const watchBases: Array<{ file: string; kind: WatchKind }> = [{ file: configPath, kind: "config" }];
 	for (const f of baseForms(configPath)) exact.add(f);
 
-	// 安装副本目标:单文件形态 → 文件本体(exact);npm 目录形态 → 包根目录(prefix)。
-	// extRoot 与 ownFile 各取词法/realpath 双形交叉判定,集合同样双形收录——
-	// 避免符号链接目录(如 macOS /var → /private/var)导致传入词法路径与集合错位。
-	/** List every file under a package root (npm dir install form) for the tamper
-	 *  baseline (#26): write protection covers the whole package dir, so the watch
-	 *  scope must not lag behind it — a planted manifest entry must not survive to
-	 *  the next session undetected. node_modules/.git are skipped; depth and file
-	 *  count are bounded so a planted oversized tree cannot blow up the next
-	 *  session's baseline build (defense in depth, requires a prior bypass). */
 	const listPackageFiles = (root: string): string[] => {
 		const out: string[] = [];
 		const walk = (dir: string, depth: number): void => {
-			if (depth > 16 || out.length >= 500) return;
+			if (depth > MAX_WATCH_WALK_DEPTH || out.length >= MAX_WATCH_FILES) return;
 			let names: string[];
 			try {
 				names = fs.readdirSync(dir);
@@ -1522,7 +1537,7 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 					continue;
 				}
 				if (st.isDirectory()) walk(full, depth + 1);
-				else if (st.isFile() && out.length < 500) out.push(full);
+				else if (st.isFile() && out.length < MAX_WATCH_FILES) out.push(full);
 			}
 		};
 		walk(root, 0);
@@ -1530,17 +1545,39 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 	};
 
 	const extTargets = new Set<string>();
+	let isPiInstall = false;
+	let installedUnderPiExtDir = false;
 	if (ownFile) {
-		watchBases.push({ file: ownFile, kind: "extension" });
-		const seenWatch = new Set<string>([ownFile]);
+		const watchIndexByCanonical = new Map<string, number>();
+		const registerWatched = (file: string, kind: WatchKind): void => {
+			const canonicalKeys = rebuiltForms(file).map(fold);
+			let existingIdx: number | undefined;
+			for (const key of canonicalKeys) {
+				existingIdx = watchIndexByCanonical.get(key);
+				if (existingIdx !== undefined) break;
+			}
+			if (existingIdx !== undefined) {
+				if (WATCH_KIND_PRIORITY[kind] > WATCH_KIND_PRIORITY[watchBases[existingIdx].kind]) {
+					watchBases[existingIdx] = { file: watchBases[existingIdx].file, kind };
+				}
+				for (const key of canonicalKeys) watchIndexByCanonical.set(key, existingIdx);
+				return;
+			}
+			const idx = watchBases.length;
+			watchBases.push({ file, kind });
+			for (const key of canonicalKeys) watchIndexByCanonical.set(key, idx);
+		};
+		registerWatched(ownFile, "gate-extension");
+
 		let pkgRoot: string | null = null;
 		const extRoots = new Set<string>();
 		const piExtRoots = new Set<string>();
-		let isPiInstall = false;
+		const piNpmRoots = new Set<string>();
 		const agentBases = new Set(baseForms(agentDir));
 		const configRootBases = new Set([...agentBases].map((b) => path.dirname(b)));
 		for (const base of agentBases) {
 			for (const root of baseForms(path.join(base, "extensions"))) piExtRoots.add(root);
+			for (const root of baseForms(path.join(base, "npm", "node_modules"))) piNpmRoots.add(root);
 		}
 		for (const seg of [["extensions"], ["npm", "node_modules"], ["plugins", "node_modules"]]) {
 			const bases = seg[0] === "plugins" ? new Set([...agentBases, ...configRootBases]) : agentBases;
@@ -1559,30 +1596,33 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 					(singleFile ? exact : prefixes).add(f);
 					extTargets.add(f);
 				}
-				const isPiRoot = [...agentBases].some(
-					(b) => extRoot === path.join(b, "extensions") || extRoot === path.join(b, "npm", "node_modules"),
-				);
-				if (isPiRoot) isPiInstall = true;
+				if (piExtRoots.has(extRoot)) {
+					isPiInstall = true;
+					installedUnderPiExtDir = true;
+				} else if (piNpmRoots.has(extRoot)) {
+					isPiInstall = true;
+				}
 				if (!singleFile && pkgRoot === null) pkgRoot = target;
 			}
 		}
 		if (pkgRoot !== null) {
 			for (const f of listPackageFiles(pkgRoot)) {
-				if (seenWatch.has(f)) continue;
-				seenWatch.add(f);
-				watchBases.push({ file: f, kind: "extension" });
+				registerWatched(f, "gate-extension");
+			}
+		}
+		if (installedUnderPiExtDir) {
+			for (const name of EXT_ROOT_HIJACK_FILES) {
+				for (const root of piExtRoots) {
+					for (const f of baseForms(path.join(root, name))) exact.add(f);
+				}
+				registerWatched(path.join(agentDir, "extensions", name), "gate-extension");
 			}
 		}
 		if (isPiInstall) {
 			for (const root of piExtRoots) {
-				for (const f of baseForms(root)) {
-					prefixes.add(f);
-					extTargets.add(f);
-				}
+				for (const f of baseForms(root)) siblingPrefixes.add(f);
 				for (const f of listPackageFiles(root)) {
-					if (seenWatch.has(f)) continue;
-					seenWatch.add(f);
-					watchBases.push({ file: f, kind: "extension" });
+					registerWatched(f, "sibling-extension");
 				}
 			}
 		}
@@ -1591,8 +1631,8 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 	const caseFlags = CASE_INSENSITIVE_FS ? "i" : "";
 	const home = os.homedir();
 	const agentBasesAll = [...new Set(baseForms(agentDir))];
-	const buildPathPattern = (forms: string[]): RegExp | null => {
-		if (forms.length === 0) return null;
+	const buildPathAlts = (forms: string[]): string[] => {
+		if (forms.length === 0) return [];
 		const alts = new Set<string>(forms.map(escapeRegExp));
 		for (const f of forms) {
 			if (f.startsWith(home + path.sep)) {
@@ -1609,7 +1649,11 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 				}
 			}
 		}
-		return new RegExp(`(?:${[...alts].join("|")})`, caseFlags);
+		return [...alts];
+	};
+	const buildPathPattern = (forms: string[]): RegExp | null => {
+		const alts = buildPathAlts(forms);
+		return alts.length > 0 ? new RegExp(`(?:${alts.join("|")})`, caseFlags) : null;
 	};
 
 	const configForms = baseForms(configPath);
@@ -1628,25 +1672,64 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 	if (extPathRe) embeddedPathPatterns.push(extPathRe);
 	if (verdictsPathRe) embeddedPathPatterns.push(verdictsPathRe);
 
+	const extRootAlts = isPiInstall ? buildPathAlts([...siblingPrefixes]) : [];
+	if (installedUnderPiExtDir && extRootAlts.length > 0) {
+		const extRootAlt = `(?:${extRootAlts.join("|")})`;
+		const extRootHijackRe = new RegExp(`${extRootAlt}/(?:index\\.[tj]s|package\\.json)(?=$|[\\s"'\`;|&)>])`, caseFlags);
+		const extRootWholeDirRe = new RegExp(`${extRootAlt}(?=$|[\\s"'\`;|&)>]|\\/(?:$|[\\s"'\`;|&)>*?\\[\\]{}/.\\\\$]))`, caseFlags);
+		bashPatterns.push(extRootHijackRe, extRootWholeDirRe);
+		embeddedPathPatterns.push(extRootHijackRe, extRootWholeDirRe);
+	}
+
+	const siblingBashPatterns: RegExp[] = [];
+	const siblingEmbeddedPathPatterns: RegExp[] = [];
+	if (isPiInstall && extRootAlts.length > 0) {
+		const siblingPathRe = new RegExp(`(?:${extRootAlts.join("|")})(?=$|[/\\\\\\s"'\`;|&)>])`, caseFlags);
+		siblingBashPatterns.push(siblingPathRe);
+		siblingEmbeddedPathPatterns.push(siblingPathRe);
+	}
+
 	const runtimeWritePrefixes = rebuiltForms(path.join(agentDir, "sessions"));
 
-	return { exact: [...exact], prefixes: [...prefixes], readPrefixes: verdictsForms, runtimeWritePrefixes, bashPatterns, embeddedPathPatterns, watchBases };
+	return {
+		exact: [...exact],
+		prefixes: [...prefixes],
+		siblingPrefixes: [...siblingPrefixes],
+		readPrefixes: verdictsForms,
+		runtimeWritePrefixes,
+		bashPatterns,
+		siblingBashPatterns,
+		embeddedPathPatterns,
+		siblingEmbeddedPathPatterns,
+		watchBases,
+	};
 }
 
-/** Does the resolved write path hit the protected set (realpath guards against
- *  symlink bypass; nonexistent targets rebuild their real form from the
- *  nearest existing ancestor, #20) */
-export function isProtectedWritePath(rawPath: string, cwd: string, prot: ProtectedSet): boolean {
-	if (!rawPath) return false;
+/** Classify whether a resolved write path hits the gate itself ("gate"), a
+ *  non-gate sibling under <agentDir>/extensions/ ("sibling-extension"), or
+ *  neither (null). Runs two full passes over all rebuilt canonical forms so
+ *  gate targets always outrank sibling targets — e.g. a symlink inside
+ *  extensions/ aliasing pi-verdict.ts or pi-verdict.json returns "gate". */
+export function classifyProtectedWritePath(rawPath: string, cwd: string, prot: ProtectedSet): SelfProtectTargetKind | null {
+	if (!rawPath) return null;
 	const resolved = resolveHostPath(rawPath, cwd, { includeReadVariants: true });
-	if (!resolved.ok) return true;
-	for (const c of resolvePathForms(resolved, "rebuilt")) {
-		if (prot.exact.some((e) => pathEquals(c, e))) return true;
+	if (!resolved.ok) return "gate";
+	const forms = resolvePathForms(resolved, "rebuilt");
+	for (const c of forms) {
+		if (prot.exact.some((e) => pathEquals(c, e))) return "gate";
 		for (const p of prot.prefixes) {
-			if (pathEquals(c, p) || pathStartsWith(c, p)) return true;
+			if (pathEquals(c, p) || pathStartsWith(c, p)) return "gate";
 		}
+		if (prot.siblingPrefixes.some((p) => pathEquals(c, p))) return "gate";
 	}
-	return false;
+	for (const c of forms) {
+		if (prot.siblingPrefixes.some((p) => pathStartsWith(c, p))) return "sibling-extension";
+	}
+	return null;
+}
+
+export function isProtectedWritePath(rawPath: string, cwd: string, prot: ProtectedSet): boolean {
+	return classifyProtectedWritePath(rawPath, cwd, prot) !== null;
 }
 
 /** Read-deny for the verdicts dir (#54): audit records contain raw fail-closed
@@ -1689,16 +1772,31 @@ function collectInputStrings(root: unknown): { strings: string[]; truncated: boo
 	return { strings, truncated: false };
 }
 
-function hitsProtectedString(v: string, cwd: string, prot: ProtectedSet): boolean {
-	if (isProtectedReadPath(v, cwd, prot, true) || isProtectedWritePath(v, cwd, prot)) return true;
-	if (prot.embeddedPathPatterns.some((re) => re.test(v))) return true;
+function mergeTargetKind(
+	current: SelfProtectTargetKind | null,
+	next: SelfProtectTargetKind | null,
+): SelfProtectTargetKind | null {
+	if (current === "gate" || next === "gate") return "gate";
+	return next ?? current;
+}
+
+function classifyProtectedString(v: string, cwd: string, prot: ProtectedSet): SelfProtectTargetKind | null {
+	if (isProtectedReadPath(v, cwd, prot, true)) return "gate";
+	let hit = classifyProtectedWritePath(v, cwd, prot);
+	if (hit === "gate") return "gate";
+	if (prot.embeddedPathPatterns.some((re) => re.test(v))) return "gate";
+	if (prot.siblingEmbeddedPathPatterns.some((re) => re.test(v))) hit = mergeTargetKind(hit, "sibling-extension");
 	for (const m of v.matchAll(EMBEDDED_FILE_URI_RE)) {
-		if (isProtectedReadPath(m[0], cwd, prot, false) || isProtectedWritePath(m[0], cwd, prot)) return true;
+		if (isProtectedReadPath(m[0], cwd, prot, false)) return "gate";
+		hit = mergeTargetKind(hit, classifyProtectedWritePath(m[0], cwd, prot));
+		if (hit === "gate") return "gate";
 	}
 	for (const tok of bashPathTokens(v)) {
-		if (isProtectedReadPath(tok, cwd, prot, false) || isProtectedWritePath(tok, cwd, prot)) return true;
+		if (isProtectedReadPath(tok, cwd, prot, false)) return "gate";
+		hit = mergeTargetKind(hit, classifyProtectedWritePath(tok, cwd, prot));
+		if (hit === "gate") return "gate";
 	}
-	return false;
+	return hit;
 }
 
 /** ADR-0008: subagent-artifacts write exemption — EVERY canonical form must sit
@@ -1717,15 +1815,37 @@ export function isSubagentArtifactWrite(rawPath: string, cwd: string, prot: Prot
 	return forms.every((f) => inTree(f) && SUBAGENT_ARTIFACTS_SEG.test(f));
 }
 
-/** 自保护层裁决(第 0 层,先于一切):触碰门禁自身文件 → 不可豁免的 deny;其余 null 交后续层 */
-function selfProtectCheck(toolName: string, input: Record<string, unknown>, cwd: string, prot: ProtectedSet): RuleResult | null {
+function selfProtectCheck(
+	toolName: string,
+	input: Record<string, unknown>,
+	cwd: string,
+	prot: ProtectedSet,
+	siblingPolicy: SiblingExtensionsPolicy,
+): RuleResult | null {
 	switch (toolName) {
 		case "write":
-		case "edit":
-			if (isProtectedWritePath(String(input.path ?? ""), cwd, prot)) {
+		case "edit": {
+			const rawPath = String(input.path ?? "");
+			const targetKind = classifyProtectedWritePath(rawPath, cwd, prot);
+			if (targetKind === "gate") {
 				return { verdict: "deny", reason: `self-protection layer (ADR-0001): ${input.path} is part of the permission gate itself; agent-side modification is denied — edit it manually outside pi if intended` };
 			}
+			if (targetKind === "sibling-extension") {
+				if (siblingPolicy === "ask") {
+					return {
+						verdict: "ask",
+						askSource: "sibling-extension",
+						reason: `self-protection layer (ADR-0001): ${input.path} is inside Pi's auto-loaded extensions directory (in-process code); human confirmation required`,
+						targetPath: rawPath,
+					};
+				}
+				return {
+					verdict: "deny",
+					reason: `self-protection layer (ADR-0001): ${input.path} is inside Pi's auto-loaded extensions directory (in-process code that can bypass or modify pi-verdict); agent-side modification is denied by default — develop in a separate project with \`pi -e\`, edit manually outside pi, or set "siblingExtensionsPolicy": "ask" in pi-verdict.json`,
+				};
+			}
 			return null;
+		}
 		case "read":
 		case "grep":
 		case "find":
@@ -1740,26 +1860,58 @@ function selfProtectCheck(toolName: string, input: Record<string, unknown>, cwd:
 			if (prot.bashPatterns.some((re) => re.test(cmd))) {
 				return { verdict: "deny", reason: `self-protection layer (ADR-0001): command touches the permission gate's own files — user-editable only` };
 			}
+			if (prot.siblingBashPatterns.some((re) => re.test(cmd))) {
+				if (siblingPolicy === "ask") {
+					return {
+						verdict: "ask",
+						askSource: "sibling-extension",
+						reason: "self-protection layer (ADR-0001): command touches Pi's auto-loaded extensions directory (in-process code); human confirmation required",
+					};
+				}
+				return {
+					verdict: "deny",
+					reason: `self-protection layer (ADR-0001): command touches Pi's auto-loaded extensions directory (in-process code that can bypass or modify pi-verdict); agent-side access is denied by default — develop in a separate project with \`pi -e\`, run manually outside pi, or set "siblingExtensionsPolicy": "ask" in pi-verdict.json`,
+				};
+			}
 			return null;
 		}
 		default: {
 			const { strings, truncated } = collectInputStrings(input);
+			let siblingMatch: string | null = null;
 			for (const v of strings) {
-				if (hitsProtectedString(v, cwd, prot)) {
+				const kind = classifyProtectedString(v, cwd, prot);
+				if (kind === "gate") {
 					return { verdict: "deny", reason: `self-protection layer (#54/ADR-0001): ${v.slice(0, 200)} names a gate-protected path (verdict audit records / the gate's own files) — agent-side access is denied regardless of tool kind` };
 				}
+				if (kind === "sibling-extension" && siblingMatch === null) siblingMatch = v;
 			}
 			if (truncated) {
 				return { verdict: "deny", reason: `self-protection layer (#54/ADR-0001): tool input exceeded safe inspection bounds (${MAX_SELF_PROTECT_NODES} nodes)` };
+			}
+			if (siblingMatch !== null) {
+				const snippet = siblingMatch.slice(0, 200);
+				if (siblingPolicy === "ask") {
+					return {
+						verdict: "ask",
+						askSource: "sibling-extension",
+						reason: `self-protection layer (ADR-0001): ${snippet} touches Pi's auto-loaded extensions directory (in-process code); human confirmation required`,
+						targetPath: snippet,
+					};
+				}
+				return {
+					verdict: "deny",
+					reason: `self-protection layer (ADR-0001): ${snippet} touches Pi's auto-loaded extensions directory (in-process code that can bypass or modify pi-verdict); agent-side access is denied by default — develop in a separate project with \`pi -e\`, edit manually outside pi, or set "siblingExtensionsPolicy": "ask" in pi-verdict.json`,
+				};
 			}
 			return null;
 		}
 	}
 }
 
-/** 变更检测双选文案(ADR-0001:选项即动作,消除 Yes/No 映射歧义;按钮惯例用动词原形) */
 const CONFIG_ACCEPT_CHOICE = "Accept the new version — re-baseline and continue (applies to new sessions as usual)";
 const CONFIG_DECLINE_CHOICE = "Decline — restore the session baseline (revert + fail-closed for the rest of this session)";
+const SIBLING_ACCEPT_CHOICE = "Accept the new version — re-baseline and continue";
+const SIBLING_DECLINE_CHOICE = "Decline — restore the session baseline (revert + fail-closed for the rest of this session)";
 
 /** 变更检测基线快照(ADR-0001 一期):全文读入内存;不存在/不可读 → content=null */
 function takeSnapshots(bases: Array<{ file: string; kind: WatchKind }>): Array<{ file: string; kind: WatchKind; content: Buffer | null }> {
@@ -1825,16 +1977,55 @@ class IntegrityWatch {
 		this._tampered = false;
 	}
 
-	/** 从快照回写变化文件(扩展进程自身执行,不经门禁)+ fail-closed 置位 */
+	rebaselineFiles(targetForms: ReadonlySet<string>, kind: ConfirmableWatchKind): void {
+		if (targetForms.size === 0) return;
+		for (const s of this.snapshots) {
+			if (s.kind !== kind) continue;
+			const sForms = rebuiltForms(s.file);
+			let matched = false;
+			for (const sf of sForms) {
+				for (const tf of targetForms) {
+					if (pathEquals(sf, tf)) {
+						matched = true;
+						break;
+					}
+				}
+				if (matched) break;
+			}
+			if (!matched) continue;
+			let current: Buffer | null = null;
+			try {
+				current = fs.readFileSync(s.file);
+			} catch {}
+			s.content = current;
+		}
+	}
+
+	rebaselineChanged(changed: ReadonlyArray<{ file: string; kind: ConfirmableWatchKind }>): void {
+		const byKind = new Map<ConfirmableWatchKind, Set<string>>();
+		for (const c of changed) {
+			let set = byKind.get(c.kind);
+			if (!set) {
+				set = new Set<string>();
+				byKind.set(c.kind, set);
+			}
+			for (const f of rebuiltForms(c.file)) set.add(f);
+		}
+		for (const [kind, forms] of byKind) this.rebaselineFiles(forms, kind);
+	}
+
 	restoreAndFailClose(changed: Array<{ file: string }>, cause: string): { reason: string; files: string } {
 		for (const c of changed) {
 			const s = this.snapshots.find((x) => x.file === c.file);
-			if (s && s.content !== null) {
+			if (!s) continue;
+			if (s.content !== null) {
 				try {
 					fs.writeFileSync(s.file, s.content);
-				} catch {
-					/* 还原失败:仍 fail-closed */
-				}
+				} catch {}
+			} else {
+				try {
+					fs.unlinkSync(s.file);
+				} catch {}
 			}
 		}
 		this._tampered = true;
@@ -1845,19 +2036,23 @@ class IntegrityWatch {
 
 /**
  * Tool call → rule-layer verdict. Order (#12; ADR-0001 adds layer 0; ADR-0002 inserts denyPaths):
- *   0. self-protection — deny is terminal (no config exempts it, not even builtinDenyFloor:false)
+ *   0. self-protection — gate-own hits and default sibling denies are terminal (no config
+ *      exempts them, not even builtinDenyFloor:false); under siblingExtensionsPolicy: "ask",
+ *      sibling hits establish an ask floor that stricter layers can escalate/own but looser
+ *      layers (user allow, ignoreTools, in-cwd allow) cannot bypass
  *   1. built-in base (bash danger regex floor / path sensitivity grading) — deny is terminal
  *      (the floor can be turned off via builtinDenyFloor)
- *   2. user deny → deny (beats allow)
- *   3. denyPaths hit → terminal ask (ADR-0002: the declaring user adjudicates; before user allow)
- *   4. user allow → allow
- *   5. base (path tools' default allow/gray; uncovered tools: ignoreTools hit → allow
+ *   2. user deny → deny (beats sibling ask and allow)
+ *   3. denyPaths hit → terminal ask (ADR-0002: preserves zero path plaintext; before sibling ask and allow)
+ *   4. sibling-extension ask floor (when siblingExtensionsPolicy === "ask")
+ *   5. user allow → allow
+ *   6. base (path tools' default allow/gray; uncovered tools: ignoreTools hit → allow
  *      passthrough, else gray) → classifier
  */
 function classifyByRules(toolName: string, input: Record<string, unknown>, cwd: string, user: UserRules, prot: ProtectedSet, denyPathBases: string[]): RuleResult {
-	// 第 0 层:自保护层(ADR-0001)——先于一切,不可经任何配置豁免
-	const sp = selfProtectCheck(toolName, input, cwd, prot);
-	if (sp) return sp;
+	const sp = selfProtectCheck(toolName, input, cwd, prot, user.siblingExtensionsPolicy);
+	if (sp?.verdict === "deny") return sp;
+	const siblingAskFloor = sp?.verdict === "ask" ? sp : null;
 
 	let base: RuleResult;
 	const kind = toolKind(toolName);
@@ -1918,14 +2113,11 @@ function classifyByRules(toolName: string, input: Record<string, unknown>, cwd: 
 		for (const re of user.deny) {
 			if (targets.deny.some((t) => re.test(t))) return { verdict: "deny", reason: `user deny rule: ${re.source}` };
 		}
-		// denyPaths hit → terminal ask (ADR-0002): after user deny, before user allow —
-		// a protected path is the user's exception to their own allow rules.
-		// The matched path goes to `detail` (confirm dialog only): reasons travel back
-		// into the agent context, so plaintext there would leak the declaration.
 		const hit = hitDenyPaths(toolName, input, cwd, denyPathBases);
-		if (hit) return { verdict: "ask", reason: "user-declared protected path (denyPaths) [path withheld; see pi-verdict.json]", detail: hit };
-		if (user.allow.length > 0 && targets.allow.length > 0 && targets.allow.every((t) => user.allow.some((re) => re.test(t)))) return { verdict: "allow", reason: "user allow rule" };
+		if (hit) return { verdict: "ask", askSource: "protected-path", reason: "user-declared protected path (denyPaths) [path withheld; see pi-verdict.json]", uiOnlyProtectedPath: hit };
 	}
+	if (siblingAskFloor) return siblingAskFloor;
+	if (targets !== null && user.allow.length > 0 && targets.allow.length > 0 && targets.allow.every((t) => user.allow.some((re) => re.test(t)))) return { verdict: "allow", reason: "user allow rule" };
 	return base;
 }
 
@@ -2620,9 +2812,9 @@ export interface AuditRecord {
 	rawResponse: string | null;
 	verdict: "allow" | "ask" | "deny";
 	reason: string;
-	/** #62: protected-path asks are recorded too — their user answers grade the
-	 *  denyPaths rules; rule allow/deny verdicts remain unaudited. */
-	source: "model" | "fail-closed" | "protected-path";
+	/** #62 / #108: protected-path and sibling-extension asks are recorded too — their
+	 *  user answers provide ground truth; rule allow/deny verdicts remain unaudited. */
+	source: "model" | "fail-closed" | "protected-path" | "sibling-extension";
 	degraded: boolean;
 	/** #62 ground truth: the user's answer to an interactive ask confirm. Present only
 	 *  on records whose interactive ask ran; headless/degraded asks omit it.
@@ -2913,10 +3105,11 @@ export class SessionState {
 // 判定管线(adjudicate):tool_call → Verdict 的唯一裁决入口,零 UI 依赖
 // ============================================================================
 
-/** 裁决来源:呈现模板的键之一(与 degraded 正交分解)。rule = 规则层(含自保护层
- *  ——同走规则呈现模板);protected-path = denyPaths 命中;classifier = 灰区分类器
- *  结果(含其 fail-closed——呈现模板相同);fail-closed = 无可用分类器模型 */
-export type VerdictSource = "rule" | "protected-path" | "classifier" | "fail-closed";
+/** Verdict source: presentation template key (orthogonal to degraded).
+ *  rule = deterministic rule layer (incl. self-protection hard-deny);
+ *  protected-path = denyPaths ask; sibling-extension = opt-in sibling extension ask;
+ *  classifier = gray-zone classifier outcome; fail-closed = no classifier model available. */
+export type VerdictSource = "rule" | "protected-path" | "sibling-extension" | "classifier" | "fail-closed";
 
 /** 判定管线的输出值对象:一次 tool_call 的完整裁决。detail 为 UI-only 明文(受保护
  *  路径仅入本地确认框,ADR-0002 零泄漏承诺——reason 与通知永不携带);degraded 标记
@@ -3081,14 +3274,33 @@ export async function adjudicate(
 	});
 
 	if (rule.verdict === "ask") {
-		// denyPaths 命中 → ask 终局(ADR-0002):声明者本人裁决例外;无 UI 降级为 deny
+		const askSource = rule.askSource;
+		const detail = rule.askSource === "protected-path" ? rule.uiOnlyProtectedPath : rule.targetPath;
 		if (env.hasUI) {
-			const ppRecord: AuditRecord = { ...buildRecord({ verdict: "ask", reason: rule.reason ?? "", source: "protected-path", degraded: false }, null), detail: rule.detail };
-			return { verdict: "ask", reason: rule.reason ?? "", detail: rule.detail, source: "protected-path", degraded: false, ...(state.audit ? { pendingAudit: ppRecord } : {}) };
+			const askRecord: AuditRecord = {
+				...buildRecord({ verdict: "ask", reason: rule.reason, source: askSource, degraded: false }, null),
+				...(detail !== undefined ? { detail } : {}),
+			};
+			return {
+				verdict: "ask",
+				reason: rule.reason,
+				...(detail !== undefined ? { detail } : {}),
+				source: askSource,
+				degraded: false,
+				...(state.audit ? { pendingAudit: askRecord } : {}),
+			};
 		}
-		// headless: the ask degrades to deny — recorded like the gray-zone rule (the effective post-degradation verdict is what lands in the record)
-		state.audit?.append({ ...buildRecord({ verdict: "deny", reason: rule.reason ?? "", source: "protected-path", degraded: true }, null), detail: rule.detail });
-		return { verdict: "deny", reason: rule.reason ?? "", detail: rule.detail, source: "protected-path", degraded: true };
+		state.audit?.append({
+			...buildRecord({ verdict: "deny", reason: rule.reason, source: askSource, degraded: true }, null),
+			...(detail !== undefined ? { detail } : {}),
+		});
+		return {
+			verdict: "deny",
+			reason: rule.reason,
+			...(detail !== undefined ? { detail } : {}),
+			source: askSource,
+			degraded: true,
+		};
 	}
 
 	// 灰区 → 分类器;无可用模型 → fail-closed
@@ -3167,9 +3379,11 @@ function blockedReason(tag: string, detail: string): string {
 	return `[auto-mode ${tag} block] BLOCKED — this action did NOT run. Reason: ${clean || "(no further reason given)"}. Report the block to the user; never claim it succeeded or completed.`;
 }
 
-/** Optional dependency injection for tests (#35): fake the compat fallback loader. */
+/** Optional dependency injection for tests (#35, #108): fake the compat fallback
+ *  loader or override OWN_FILE_PATH to simulate installed pi layouts. */
 export interface AutoModeDeps {
 	compatLoader?: CompatLoader;
+	ownFilePath?: string | null;
 }
 
 export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
@@ -3180,9 +3394,11 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 
 	let enabled = pi.getFlag("auto-mode") !== false;
 	const debug = pi.getFlag("auto-mode-debug") === true || process.env.PI_AUTO_MODE_DEBUG === "1";
+	const ownFile = deps.ownFilePath === undefined ? OWN_FILE_PATH : deps.ownFilePath;
 	// 会话态与门禁完整性监视:复位清单各归 SessionState.reset / IntegrityWatch.startSession
-	const state = new SessionState(buildProtectedSet(agentDirPath(), OWN_FILE_PATH), undefined, agentDirPath());
+	const state = new SessionState(buildProtectedSet(agentDirPath(), ownFile), undefined, agentDirPath());
 	const integrity = new IntegrityWatch(state.prot.watchBases);
+	const pendingSiblingRebaseline = new Map<string, Set<string>>();
 	let warnedAskTimeoutOverride = false;
 
 	/** ADR-0010: resolve effective askTimeoutSeconds (flag > env > config > null) and
@@ -3260,6 +3476,7 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 			if (debug) {
 				if (v.source === "rule") ctx.ui.notify(`🛡️ allow (rule): ${action}`, "info");
 				else if (v.source === "protected-path") ctx.ui.notify("🛡️ allow (protected-path confirm)", "info");
+				else if (v.source === "sibling-extension") ctx.ui.notify("🛡️ allow (sibling-extension confirm)", "info");
 				else ctx.ui.notify(`🛡️ allow (classifier): ${v.reason}\n  ${action}`, "info");
 			} else if (state.userRules.notifyAllows && v.source === "classifier") {
 				ctx.ui.notify(`🛡️ allow (classifier): ${v.reason}\n  ${action}`, "info");
@@ -3271,6 +3488,10 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 				// 无 action 行:action 串可内嵌被触路径,通知不得携带受保护路径明文
 				ctx.ui.notify(`🛡️ Auto Mode blocked (non-interactive, protected-path ask→deny): ${v.reason}`, "warning");
 				return { block: { block: true, reason: blockedReason("protected-path", `ask degraded to block in non-interactive mode: ${v.reason}`) } };
+			}
+			if (v.source === "sibling-extension") {
+				ctx.ui.notify(`🛡️ Auto Mode blocked (non-interactive, sibling-extension ask→deny): ${v.reason}\n  ${action}`, "warning");
+				return { block: { block: true, reason: blockedReason("self-protection", `sibling-extension ask degraded to block in non-interactive mode: ${v.reason}`) } };
 			}
 			if (v.source === "fail-closed") {
 				ctx.ui.notify(`🛡️ Auto Mode blocked: ${v.reason}\n  ${action}`, "warning");
@@ -3286,6 +3507,7 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 		// ask → 人工确认;非交互已在管线内降级,能走到这里的必有 UI
 		const timeoutSeconds = effectiveAskTimeout(ctx);
 		const isProtectedPath = v.source === "protected-path";
+		const isSiblingExtension = v.source === "sibling-extension";
 		if (timeoutSeconds === 0) {
 			// ADR-0010: immediate auto-deny without opening a dialog (useful for non-UI RPC clients).
 			if (isProtectedPath) {
@@ -3293,6 +3515,13 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 				ctx.ui.notify(`🛡️ Auto Mode blocked (ask auto-denied, askTimeoutSeconds=0, protected-path): ${v.reason}`, "warning");
 				return {
 					block: { block: true, reason: blockedReason("ask-timeout", `protected-path ask auto-denied immediately (askTimeoutSeconds=0): ${v.reason}`) },
+					askOutcome: "timed-out",
+				};
+			}
+			if (isSiblingExtension) {
+				ctx.ui.notify(`🛡️ Auto Mode blocked (ask auto-denied, askTimeoutSeconds=0, sibling-extension): ${v.reason}\n  ${action}`, "warning");
+				return {
+					block: { block: true, reason: blockedReason("ask-timeout", `sibling-extension ask auto-denied immediately (askTimeoutSeconds=0): ${v.reason}`) },
 					askOutcome: "timed-out",
 				};
 			}
@@ -3325,6 +3554,32 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 			}
 			return {
 				block: { block: true, reason: blockedReason("user-declined", "user declined protected-path access") },
+				askOutcome: "declined",
+			};
+		}
+		if (isSiblingExtension) {
+			const truncationWarning = action.includes("…[truncated]…")
+				? `\n\nWARNING: Payload was truncated at ${MAX_ACTION_CHARS} chars — full code is NOT shown in this dialog. Inspect the file after saving.`
+				: "";
+			const res = await runTimedDialog(timeoutSeconds, ctx.signal, (opts) =>
+				ctx.ui.confirm(
+					"🛡️ Auto Mode: sibling extension write (in-process code)",
+					`${action}${truncationWarning}\n\nThis target is inside Pi's auto-loaded extensions directory. Code written here runs in-process with unrestricted privileges on next startup or /reload and can bypass or modify pi-verdict.\n\nAllow this modification?${timeoutNote}`,
+					opts,
+				));
+			if (res.value === true) {
+				if (debug) ctx.ui.notify("🛡️ allow (sibling-extension confirm)", "info");
+				return { askOutcome: "allowed" };
+			}
+			if (res.timedOut && dur) {
+				ctx.ui.notify(`🛡️ Auto Mode blocked (ask timed out after ${dur}, sibling-extension): ${v.reason}\n  ${action}`, "warning");
+				return {
+					block: { block: true, reason: blockedReason("ask-timeout", `user did not respond to sibling-extension confirmation within ${dur}: ${v.reason}`) },
+					askOutcome: "timed-out",
+				};
+			}
+			return {
+				block: { block: true, reason: blockedReason("user-declined", "user declined sibling-extension modification") },
 				askOutcome: "declined",
 			};
 		}
@@ -3383,6 +3638,7 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	pi.on("session_start", async (_event, ctx) => {
 		const report = state.reset(ctx.cwd);
 		warnedAskTimeoutOverride = false;
+		pendingSiblingRebaseline.clear();
 		integrity.startSession();
 		state.audit?.prune(); // #54: converge to the AUDIT_KEEP_SESSIONS most recent files at session start
 		if (report.skipped.length > 0) {
@@ -3410,6 +3666,7 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	const toggleHint = () => (registeredToggleKey ? ` · toggle: ${registeredToggleKey}` : "");
 	/** Status line denyPaths count (ADR-0002): shown only when configured */
 	const denyPathsHint = () => (state.userRules.denyPaths.length > 0 ? `\ndenyPaths: ${state.userRules.denyPaths.length} active` : "");
+	const siblingExtensionsHint = () => (state.userRules.siblingExtensionsPolicy === "ask" ? "\nsibling extensions: ask (opt-in)" : "");
 	/** Status line audit hint (#54): shown only while the sink is active */
 	const auditHint = () => (state.audit ? `\naudit: on → ${state.audit.dir}` : "");
 	/** Status line classifier-context hint (ADR-0009): shown only when something is declared;
@@ -3445,7 +3702,7 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 			const arg = args.trim().toLowerCase();
 			// 裸调用:只读状态展示,无副作用
 			if (arg === "") {
-				ctx.ui.notify(`${enabled ? "🛡️ Auto Mode: on" : "Auto Mode: off"}\n${denyPathsHint()}${auditHint()}${contextHint()}${askTimeoutHint(ctx)}${fallbackHint()}\nUsage: /automode on|off|config${toggleHint()}`, "info");
+				ctx.ui.notify(`${enabled ? "🛡️ Auto Mode: on" : "Auto Mode: off"}\n${denyPathsHint()}${siblingExtensionsHint()}${auditHint()}${contextHint()}${askTimeoutHint(ctx)}${fallbackHint()}\nUsage: /automode on|off|config${toggleHint()}`, "info");
 			return;
 			}
 			// config 子命令:显示配置文件路径
@@ -3704,35 +3961,45 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 		}
 		const changed = integrity.detect();
 		if (changed.length > 0) {
-			// 差分处置(ADR-0001 定稿 D):仅 config 变化且有 UI → select 双选(选项即动作);
-			// 扩展副本被改 / 无 UI → 一律还原 + fail-closed。
-			// 用户合法的会话中手工编辑经「保留」一次确认即重建基线、会话照常
-		// (新配置照旧下一会话生效);无条件自动还原会把长驻会话变成
-		// 「用户永远无法修改配置」,与「仅用户可改」的设计初衷相悖。
-			if (ctx.hasUI && changed.every((c) => c.kind === "config")) {
-				// select 双选:选项文案即按钮(避免 confirm 固定 Yes/No 的映射歧义);
-				// 关闭对话框(Esc → undefined)或超时(ADR-0010)无人背书,取安全侧同 Decline
+			const isConfirmableChange = (c: { file: string; kind: WatchKind }): c is { file: string; kind: ConfirmableWatchKind } =>
+				c.kind === "config" || c.kind === "sibling-extension";
+			if (ctx.hasUI && changed.every(isConfirmableChange)) {
+				const confirmableChanged: Array<{ file: string; kind: ConfirmableWatchKind }> = changed.filter(isConfirmableChange);
+				const allConfig = confirmableChanged.every((c) => c.kind === "config");
+				const allSibling = confirmableChanged.every((c) => c.kind === "sibling-extension");
+				const label = allConfig ? "config" : allSibling ? "sibling extension" : "config and sibling extension";
 				const askTimeout = effectiveAskTimeout(ctx);
 				if (askTimeout === 0) {
-					return presentTamper(changed, ctx, "config change auto-declined (askTimeoutSeconds=0)");
+					return presentTamper(changed, ctx, `${label} change auto-declined (askTimeoutSeconds=0)`);
 				}
 				const tamperDur = askTimeout !== null ? formatAskTimeoutSeconds(askTimeout) : null;
-				const tamperTitle = tamperDur
-					? `🛡️ pi-verdict: PROTECTED CONFIG CHANGED (auto-restore in ${tamperDur})`
-					: "🛡️ pi-verdict: PROTECTED CONFIG CHANGED";
+				const changedNames = [...new Set(confirmableChanged.filter((c) => c.kind === "sibling-extension").map((c) => path.basename(c.file)))].join(", ");
+				const baseTitle = allConfig
+					? "🛡️ pi-verdict: PROTECTED CONFIG CHANGED"
+					: allSibling
+						? `🛡️ pi-verdict: SIBLING EXTENSION CHANGED (${changedNames})`
+						: `🛡️ pi-verdict: PROTECTED CONFIG & SIBLING EXTENSION CHANGED (${changedNames})`;
+				const tamperTitle = tamperDur ? `${baseTitle} (auto-restore in ${tamperDur})` : baseTitle;
+				const acceptChoice = allConfig ? CONFIG_ACCEPT_CHOICE : SIBLING_ACCEPT_CHOICE;
+				const declineChoice = allConfig ? CONFIG_DECLINE_CHOICE : SIBLING_DECLINE_CHOICE;
 				const res = await runTimedDialog(askTimeout, ctx.signal, (opts) =>
-					ctx.ui.select(tamperTitle, [CONFIG_ACCEPT_CHOICE, CONFIG_DECLINE_CHOICE], opts));
-				if (res.value === CONFIG_ACCEPT_CHOICE) {
-					integrity.rebaseline(); // 重建基线
-					ctx.ui.notify("pi-verdict: config change accepted — new baseline taken; applies to new sessions as usual", "info");
+					ctx.ui.select(tamperTitle, [acceptChoice, declineChoice], opts));
+				if (res.value === acceptChoice) {
+					integrity.rebaselineChanged(confirmableChanged);
+					ctx.ui.notify(
+						allConfig
+							? "pi-verdict: config change accepted — new baseline taken; applies to new sessions as usual"
+							: `pi-verdict: ${label} change accepted — new baseline taken`,
+						"info",
+					);
 				} else {
 					const cause = res.timedOut && tamperDur
-						? `config dialog timed out after ${tamperDur}`
+						? `${label} dialog timed out after ${tamperDur}`
 						: res.aborted
-							? "config dialog aborted"
+							? `${label} dialog aborted`
 							: res.value === undefined
-								? "config dialog dismissed"
-								: "config change declined by user";
+								? `${label} dialog dismissed`
+								: `${label} change declined by user`;
 					return presentTamper(changed, ctx, cause);
 				}
 			} else {
@@ -3783,6 +4050,25 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 			const lateWarning = state.audit?.drainWarning();
 			if (lateWarning) ctx.ui.notify(`pi-verdict: ${lateWarning}`, "warning");
 		}
+		if (
+			verdict.source === "sibling-extension" &&
+			presented.block === undefined &&
+			presented.askOutcome === "allowed" &&
+			(event.toolName === "write" || event.toolName === "edit") &&
+			event.toolCallId
+		) {
+			const resolved = resolveHostPath(String(input.path ?? ""), ctx.cwd, { includeReadVariants: event.toolName !== "write" });
+			if (resolved.ok) {
+				pendingSiblingRebaseline.set(event.toolCallId, new Set(resolvePathForms(resolved, "rebuilt")));
+			}
+		}
 		return presented.block;
+	});
+
+	pi.on("tool_result", (event) => {
+		const forms = pendingSiblingRebaseline.get(event.toolCallId);
+		if (!forms) return;
+		pendingSiblingRebaseline.delete(event.toolCallId);
+		if (!event.isError) integrity.rebaselineFiles(forms, "sibling-extension");
 	});
 }

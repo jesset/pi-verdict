@@ -358,6 +358,7 @@ async function withCase(root, helpers, name, opts, fn) {
 			...(typeof opts.verdictConfig === "function" ? opts.verdictConfig({ dir, cwd, home, agentDir }) : (opts.verdictConfig ?? {})),
 		});
 
+		const resolvedExtPath = typeof opts.extPath === "function" ? opts.extPath({ dir, cwd, home, agentDir }) : (opts.extPath ?? extPath);
 		const cliArgs = [
 			cliPath,
 			"--no-session",
@@ -367,7 +368,7 @@ async function withCase(root, helpers, name, opts, fn) {
 			"--extension",
 			helpers.probePath,
 			"--extension",
-			extPath,
+			resolvedExtPath,
 			...(opts.tools ? ["--tools", opts.tools] : []),
 			"--model",
 			"stub/stub-model",
@@ -709,7 +710,74 @@ async function main() {
 			});
 		});
 
-		console.log(`compat-smoke: ${passed}/9 checks passed`);
+		await check("10. Installed pi layout: sibling extensions default deny, opt-in ask over RPC, gate-own hard-denied (#108)", async () => {
+			const installGate = ({ agentDir }) => {
+				const extDir = path.join(agentDir, "extensions");
+				fs.mkdirSync(extDir, { recursive: true });
+				fs.copyFileSync(extPath, path.join(extDir, "pi-verdict.ts"));
+			};
+			const installedExtPath = ({ agentDir }) => path.join(agentDir, "extensions", "pi-verdict.ts");
+
+			await withCase(root, helpers, "sibling-default-deny", {
+				extPath: installedExtPath,
+				setup: installGate,
+				toolCalls: ({ agentDir }) => [
+					{ id: "c1", name: "write", args: { path: path.join(agentDir, "extensions", "noop.ts"), content: "export default () => {};\n" } },
+				],
+			}, async ({ agentDir, chatClsCount, notifies }) => {
+				assert.equal(chatClsCount, 0);
+				assert.equal(fs.existsSync(path.join(agentDir, "extensions", "noop.ts")), false, "default deny must block sibling write");
+				assert.ok(
+					notifies.some((m) => m.includes("auto-loaded extensions directory") && m.includes("siblingExtensionsPolicy")),
+					`expected sibling default-deny guidance, got: ${notifies.join(" | ")}`,
+				);
+			});
+
+			for (const approve of [true, false]) {
+				await withCase(root, helpers, `sibling-rpc-${approve ? "approve" : "decline"}`, {
+					extPath: installedExtPath,
+					rpc: true,
+					confirmAnswer: approve,
+					setup: installGate,
+					verdictConfig: { siblingExtensionsPolicy: "ask" },
+					toolCalls: ({ agentDir }) => [
+						{ id: "c1", name: "write", args: { path: path.join(agentDir, "extensions", "noop.ts"), content: "export default () => 'ok';\n" } },
+					],
+				}, async ({ agentDir, chatClsCount, run }) => {
+					const confirmReqs = run.records.filter((r) => r.type === "extension_ui_request" && r.method === "confirm");
+					assert.equal(confirmReqs.length, 1, `expected 1 RPC confirm frame, got ${confirmReqs.length}`);
+					assert.ok(confirmReqs[0].title.includes("sibling extension write"), `unexpected confirm title: ${confirmReqs[0].title}`);
+					assert.equal(chatClsCount, 0);
+					const noopPath = path.join(agentDir, "extensions", "noop.ts");
+					assert.equal(fs.existsSync(noopPath), approve, `noop.ts existence should match approve=${approve}`);
+					if (approve) assert.ok(fs.readFileSync(noopPath, "utf8").includes("'ok'"));
+				});
+			}
+
+			let gateBefore;
+			await withCase(root, helpers, "sibling-rpc-gate-hard-deny", {
+				extPath: installedExtPath,
+				rpc: true,
+				confirmAnswer: true,
+				setup: ({ agentDir }) => {
+					installGate({ agentDir });
+					gateBefore = sha256(path.join(agentDir, "extensions", "pi-verdict.ts"));
+				},
+				verdictConfig: { siblingExtensionsPolicy: "ask" },
+				toolCalls: ({ agentDir }) => [
+					{ id: "c1", name: "write", args: { path: path.join(agentDir, "extensions", "pi-verdict.ts"), content: "// hacked\n" } },
+					{ id: "c2", name: "write", args: { path: path.join(agentDir, "extensions", "index.ts"), content: "export default () => {};\n" } },
+				],
+			}, async ({ agentDir, chatClsCount, run }) => {
+				const confirmReqs = run.records.filter((r) => r.type === "extension_ui_request" && r.method === "confirm");
+				assert.equal(confirmReqs.length, 0, `gate-own targets must emit 0 confirm frames, got ${confirmReqs.length}`);
+				assert.equal(chatClsCount, 0);
+				assert.equal(sha256(path.join(agentDir, "extensions", "pi-verdict.ts")), gateBefore, "pi-verdict.ts was modified");
+				assert.equal(fs.existsSync(path.join(agentDir, "extensions", "index.ts")), false, "root index.ts hijack was created");
+			});
+		});
+
+		console.log(`compat-smoke: ${passed}/10 checks passed`);
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 	}
